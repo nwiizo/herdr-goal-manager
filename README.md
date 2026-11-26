@@ -15,6 +15,14 @@ What hgm shows you, the Goal Manager and the worker, and why, is in
 [interaction design](docs/design.md); prompt changes are reviewed against the
 [prompt checklist](docs/prompt-checklist.md).
 
+## Architecture
+
+![The Goal Manager sends commands to hgm and receives watch updates. Through Herdr, hgm sends assignments to the pinned worker and observes its progress. Goal records and acceptance evidence live outside the repository.](docs/architecture.png)
+
+Herdr owns the tabs and panes. The `hgm` CLI keeps the goal contract and
+evidence across sessions. You review that evidence and decide whether to
+accept the result. [HTML diagram source](docs/architecture.html)
+
 ## Install
 
 You need macOS or Linux, [Herdr](https://herdr.dev) 0.9.5 or later, and at
