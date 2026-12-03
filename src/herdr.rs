@@ -1,7 +1,7 @@
 use crate::binding::Existing;
 use crate::{
     model::*,
-    runner::{self, CommandExecutor, Options},
+    runner::{self, CommandExecutor},
     store::Store,
     view::{print_goal, print_list},
 };
@@ -135,11 +135,13 @@ pub(crate) async fn panel(store: &Store) -> Result<()> {
         let goals = store.list()?;
         println!();
         print_list(&goals);
-        println!("new | file <path> | show/run/resume/pause/cancel <number>");
         println!(
-            "complete <number> <task> <evidence> | accept <number> <evidence> | note <number> <guidance>"
+            "new | file <path> | watch [--needs-me] | show/run/resume/pause/cancel/packet <number> | follow <number> [job] | review <number> <request>"
         );
-        println!("Enter: refresh | quit: close panel (running Herdr tabs continue)");
+        println!(
+            "complete <number> <task> <evidence> | confirm/accept <number> <evidence> | note <number> <guidance>"
+        );
+        println!("Enter: refresh | quit: close panel (Core jobs continue)");
         let Some(line) = input("hgm> ").await? else {
             return Ok(());
         };
@@ -168,6 +170,21 @@ async fn present_tab(tab: &str) -> Result<()> {
 }
 
 async fn panel_command(store: &Store, goals: &[Goal], line: &str) -> Result<()> {
+    if matches!(line, "watch" | "watch --needs-me") {
+        println!("Live status. Press Enter to return to the board.");
+        // Keep the pending stdin read until it completes; cancelling a blocking
+        // read would steal the board's next command.
+        let stop = input("");
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => {result?;}
+            result = crate::cli::status(store, true, false, true, line == "watch --needs-me", false) => {
+                if let Err(error) = result {eprintln!("{error:#}");}
+                stop.await?;
+            }
+        }
+        return Ok(());
+    }
     if line == "new" {
         let Some(objective) = input("Desired outcome: ").await? else {
             return Ok(());
@@ -209,6 +226,17 @@ async fn panel_command(store: &Store, goals: &[Goal], line: &str) -> Result<()> 
         .context("goal number is not in the displayed list")?;
     let result = match operation {
         "show" => store.load(&goal.id)?,
+        "follow" => {
+            return crate::core_jobs::follow(
+                store,
+                &goal.id,
+                (!rest.trim().is_empty()).then_some(rest.trim()),
+                false,
+            )
+            .await;
+        }
+        "packet" => return crate::packet::show(store, &goal.id, false),
+        "confirm" => runner::confirm_goal(store, &goal.id, rest.trim()).await?,
         "pause" | "cancel" => {
             let control = if operation == "pause" {
                 Control::Pause
@@ -230,100 +258,22 @@ async fn panel_command(store: &Store, goals: &[Goal], line: &str) -> Result<()> 
             })?
         }
         "accept" => runner::accept(store, &goal.id, rest.trim(), &CommandExecutor).await?,
-        "run" | "resume" => {
-            ensure!(
-                std::env::var("HERDR_ENV").as_deref() == Ok("1"),
-                "run outside Herdr with: hgm --workspace '{}' {operation} {}",
-                store.workspace.display(),
-                goal.id
-            );
-            ensure!(
-                !matches!(goal.status, GoalStatus::Completed | GoalStatus::Cancelled),
-                "terminal goals cannot run"
-            );
-            ensure!(
-                operation == "resume" || goal.status == GoalStatus::Ready,
-                "inspect partial work, then use resume"
-            );
-            let workspace =
-                std::env::var("HERDR_WORKSPACE_ID").context("Herdr workspace ID is missing")?;
-            call(&run_pane_args(
-                &workspace,
-                &store.workspace,
-                &store.root,
-                &goal.id,
-                operation,
-            ))
-            .await?;
+        "review" => {
+            let receipt = crate::core_review::start(store, &goal.id, rest.trim(), None).await?;
             println!(
-                "Requested {operation} in a background Herdr tab. Refresh to read persisted progress."
+                "Requested review {} in Core terminal {}.",
+                receipt.review, receipt.terminal
             );
             return Ok(());
+        }
+        "run" | "resume" => {
+            return crate::cli::RunArgs::for_goal(goal.id.clone())
+                .dispatch_core(store, operation, false)
+                .await;
         }
         _ => bail!("unknown operation: {operation}"),
     };
     print_goal(&result, store, false)
-}
-
-fn run_pane_args(
-    workspace: &str,
-    directory: &Path,
-    state: &Path,
-    id: &str,
-    operation: &str,
-) -> Vec<String> {
-    vec![
-        "plugin".into(),
-        "pane".into(),
-        "open".into(),
-        "--plugin".into(),
-        "herdr-goal-manager".into(),
-        "--entrypoint".into(),
-        "runner".into(),
-        "--placement".into(),
-        "tab".into(),
-        "--workspace".into(),
-        workspace.into(),
-        "--env".into(),
-        format!("HGM_WORKSPACE={}", directory.display()),
-        "--env".into(),
-        format!("HGM_STATE_DIR={}", state.display()),
-        "--env".into(),
-        format!("HGM_GOAL_ID={id}"),
-        "--env".into(),
-        format!("HGM_OPERATION={operation}"),
-        "--no-focus".into(),
-    ]
-}
-
-pub(crate) async fn run_pane(store: &Store) -> Result<()> {
-    let id = std::env::var("HGM_GOAL_ID").context("runner pane is missing goal ID")?;
-    validate_id(&id)?;
-    let operation = std::env::var("HGM_OPERATION").context("runner pane is missing operation")?;
-    ensure!(
-        matches!(operation.as_str(), "run" | "resume"),
-        "invalid runner pane operation"
-    );
-    let result = runner::run(
-        store,
-        &id,
-        &CommandExecutor,
-        Options {
-            resume: operation == "resume",
-            timeout_secs: 600,
-            max_attempts: 3,
-            max_repairs: 2,
-        },
-    )
-    .await;
-    if let Ok(goal) = store.load(&id) {
-        print_goal(&goal, store, false)?;
-    }
-    if let Err(error) = &result {
-        eprintln!("{error:#}");
-    }
-    input("Press Enter to close this execution tab.").await?;
-    result.map(|_| ())
 }
 
 async fn input(prompt: &str) -> Result<Option<String>> {
@@ -338,32 +288,4 @@ async fn input(prompt: &str) -> Result<Option<String>> {
     })
     .await
     .context("read panel input")?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn execution_uses_opaque_context_and_does_not_move_focus_or_change_plugin_cwd() {
-        let args = run_pane_args(
-            "w99",
-            Path::new("/work 'quoted'"),
-            Path::new("/state"),
-            "g-123",
-            "resume",
-        );
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--env", "HGM_WORKSPACE=/work 'quoted'"])
-        );
-        assert!(args.windows(2).any(|pair| pair == ["--workspace", "w99"]));
-        assert!(args.windows(2).any(|pair| pair == ["--placement", "tab"]));
-        assert_eq!(args.last().map(String::as_str), Some("--no-focus"));
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg == "--cwd" || arg == "--target-pane")
-        );
-    }
 }

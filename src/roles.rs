@@ -2,7 +2,7 @@ use crate::{
     herdr_cli as herdr,
     manager::{Provider, codex_environment, manager_path, quote},
     store::Store,
-    supervision::{Target, args, live_pane, operation_lease, path, refusal, screen, session},
+    supervision::{Target, args, live_pane, operation_lease, path, session},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -12,33 +12,27 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
 const IMPL_GUIDE: &str = include_str!("../prompts/impl.md");
-const REVIEWER_GUIDE: &str = include_str!("../prompts/reviewer.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RoleKind {
     /// Implements tasks assigned to it, alongside main.
     Impl,
-    /// Reviews results against the contract without changing files.
-    Reviewer,
 }
 impl RoleKind {
     fn default_name(self) -> &'static str {
         match self {
             Self::Impl => "impl",
-            Self::Reviewer => "reviewer",
         }
     }
     pub(crate) fn guide(self) -> &'static str {
         match self {
             Self::Impl => IMPL_GUIDE,
-            Self::Reviewer => REVIEWER_GUIDE,
         }
     }
     pub(crate) fn commands(self) -> &'static [&'static str] {
         match self {
             Self::Impl => &["show", "report", "decision", "follow-up"],
-            Self::Reviewer => &["show", "review-submit"],
         }
     }
 }
@@ -395,13 +389,16 @@ pub(crate) fn caller(store: &Store, command: &str) -> Result<Option<String>> {
 }
 
 fn nudge_manager(store: &Store, goal: &str, note: &str) -> Result<bool> {
-    let context = crate::binding::session(store)?.key();
-    if !crate::watch::watch_path(store, &context)?.exists() {
+    nudge_context(store, &crate::binding::session(store)?.key(), goal, note)
+}
+
+pub(crate) fn nudge_context(store: &Store, context: &str, goal: &str, note: &str) -> Result<bool> {
+    if !crate::watch::watch_path(store, context)?.exists() {
         return Ok(false);
     }
     for _ in 0..20 {
-        if let Ok(_lease) = operation_lease(store, &context) {
-            let mut watch = crate::watch::load_watch(store, &context)?;
+        if let Ok(_lease) = operation_lease(store, context) {
+            let mut watch = crate::watch::load_watch(store, context)?;
             if watch.active && watch.goal == goal {
                 watch.pending = Some(match watch.pending.take() {
                     Some(pending) => format!("{pending}; also {note}"),
@@ -416,288 +413,6 @@ fn nudge_manager(store: &Store, goal: &str, note: &str) -> Result<bool> {
     }
     eprintln!("The manager's watch is busy; it will see this on the timeline.");
     Ok(true)
-}
-
-pub(crate) async fn request_review(
-    store: &Store,
-    goal_id: &str,
-    reviewer: &str,
-    text: &str,
-) -> Result<Value> {
-    let words = crate::model::word_units(text);
-    ensure!(
-        (1..=crate::admission::ASSIGNMENT_WORD_BUDGET).contains(&words),
-        "describe what to review in 1..{} words",
-        crate::admission::ASSIGNMENT_WORD_BUDGET
-    );
-    let context = session(store)?;
-    let role = load(store, &context.key())?
-        .remove(reviewer)
-        .with_context(|| {
-            format!("role {reviewer} is not pinned; start it with hgm role start reviewer")
-        })?;
-    ensure!(
-        role.kind == RoleKind::Reviewer,
-        "{reviewer} is not a reviewer role"
-    );
-    let goal = store.load(goal_id)?;
-    let live = live_pane(&role.target.pane).await?;
-    role.target.check(&live)?;
-    let current = screen(&role.target.pane).await?;
-    if let Some(refusal) = refusal(&live, &current) {
-        bail!("{}; nothing was sent", refusal.explain(reviewer));
-    }
-    let review = format!("r-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let digest = crate::fingerprint::digest(goal.work_dir()?)?;
-    let list = |items: &[String]| {
-        if items.is_empty() {
-            "(none)".to_string()
-        } else {
-            items.join("; ")
-        }
-    };
-    let request = format!(
-        "Review request {review} for goal {goal_id}. You are an independent reviewer: you did not write this work; do not change files.\nWhat to review: {text}\nWork dir (review the files there): {work_dir}\nGoal: {}\nAcceptance: {}\nInvariants: {}\nOut of scope: {}\nSubmit once, with findings as a JSON array on stdin:\nhgm review-submit {goal_id} --review {review} --verdict approve|revise --findings - <<'EOF'\n[{{\"severity\":\"blocking\",\"where\":\"path:line\",\"issue\":\"what is wrong\",\"evidence\":\"how you know\"}}]\nEOF\nJudge the files and the diff, not a summary of them. A finding is blocking only when you can show it: a command that fails or a line that is wrong, named in where and evidence. Everything else is advisory and becomes a follow-up. Use revise when any finding is blocking; approve allows only advisory findings (or []).",
-        goal.spec.objective,
-        list(&goal.spec.acceptance),
-        list(&goal.spec.invariants),
-        list(&goal.spec.out_of_scope),
-        work_dir = match &goal.checkout {
-            Some(checkout) => format!(
-                "{} (the goal's checkout, branch {})",
-                checkout.path.display(),
-                checkout.branch
-            ),
-            None => goal.work_dir()?.display().to_string(),
-        },
-    );
-    store.record(
-        goal_id,
-        "review_requested",
-        json!({"review": review, "reviewer": reviewer, "agent": role.target.agent,
-               "digest": digest, "text": text}),
-    )?;
-    herdr::json_query(&args(&["agent", "prompt", &role.target.pane, &request]))
-        .await
-        .context("review request delivery uncertain; inspect the reviewer before resending")?;
-    let agent = role.target.agent.as_deref().unwrap_or("");
-    let consumed = crate::supervision::input_consumed(&role.target.pane, agent)
-        .await
-        .unwrap_or(false);
-    if !consumed {
-        store.record(
-            goal_id,
-            "review_delivery",
-            json!({"review": review, "reviewer": reviewer, "consumed": false, "delivery": "uncertain"}),
-        )?;
-        return Ok(
-            json!({"review": review, "reviewer": reviewer, "status": "uncertain",
-            "message": "the request may still sit in the reviewer's input; inspect it before resending"}),
-        );
-    }
-    Ok(json!({"review": review, "reviewer": reviewer, "status": "requested"}))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Verdict {
-    Approve,
-    Revise,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Finding {
-    severity: Severity,
-    #[serde(default)]
-    r#where: String,
-    issue: String,
-    #[serde(default)]
-    evidence: String,
-}
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Severity {
-    Blocking,
-    Advisory,
-}
-
-pub(crate) async fn submit_review(
-    store: &Store,
-    goal_id: &str,
-    review: &str,
-    verdict: Verdict,
-    findings: &str,
-) -> Result<Value> {
-    let role = calling_role(store)?;
-    ensure!(
-        role.kind == RoleKind::Reviewer,
-        "only a reviewer role submits reviews"
-    );
-    crate::model::validate_id(goal_id)?;
-    let submission = store.wait_lock(&format!("{goal_id}-review-submit.lock"))?;
-    let events = store.events(goal_id)?;
-    let request = events
-        .iter()
-        .rev()
-        .find(|e| e.kind == "review_requested" && e.detail["review"] == review)
-        .with_context(|| format!("no review {review} was requested on {goal_id}"))?;
-    ensure!(
-        request.detail["reviewer"] == role.name.as_str(),
-        "review {review} was requested from {}",
-        request.detail["reviewer"]
-    );
-    ensure!(
-        !events
-            .iter()
-            .any(|e| e.kind == "reviewed" && e.detail["review"] == review),
-        "review {review} was already submitted"
-    );
-    let findings: Vec<Finding> = serde_json::from_str(findings)
-        .context("findings must be a JSON array of {severity, where, issue, evidence}")?;
-    ensure!(
-        findings.iter().all(|f| !f.issue.trim().is_empty()),
-        "every finding needs an issue"
-    );
-    let blocking = findings
-        .iter()
-        .filter(|f| f.severity == Severity::Blocking)
-        .count();
-    ensure!(
-        (verdict == Verdict::Revise) == (blocking > 0),
-        "revise needs at least one blocking finding, and approve allows none"
-    );
-    let fingerprint = crate::fingerprint::digest(store.load(goal_id)?.work_dir()?)?;
-    let current = fingerprint == request.detail["digest"];
-    store.record(
-        goal_id,
-        "reviewed",
-        json!({"review": review, "reviewer": role.name, "agent": role.target.agent,
-               "verdict": verdict, "findings": findings, "current": current,
-               "fingerprint": fingerprint}),
-    )?;
-    drop(submission);
-    let note = format!(
-        "review {review} from {}: {verdict:?} with {blocking} blocking finding(s){}; read it with hgm log {goal_id}",
-        role.name,
-        if current {
-            ""
-        } else {
-            " (stale: the workspace changed during the review)"
-        }
-    );
-    let mut delivered = nudge_manager(store, goal_id, &note)?;
-    if !delivered {
-        delivered = crate::watch::wake_manager_now(store, goal_id, &note)
-            .await
-            .unwrap_or_else(|error| {
-                eprintln!("Could not wake the manager: {error:#}");
-                false
-            });
-    }
-    Ok(
-        json!({"review": review, "verdict": verdict, "blocking": blocking, "current": current, "manager_told": delivered}),
-    )
-}
-
-pub(crate) fn review_states(
-    goal: &crate::model::Goal,
-    events: &[crate::events::Event],
-    fingerprints: &mut crate::fingerprint::Fingerprints,
-) -> Vec<Value> {
-    let mut current: Option<Option<String>> = None;
-    let mut states = vec![];
-    for event in events.iter().filter(|e| e.kind == "reviewed") {
-        let d = &event.detail;
-        let given = d["fingerprint"].as_str().map(String::from).or_else(|| {
-            events
-                .iter()
-                .find(|e| e.kind == "review_requested" && e.detail["review"] == d["review"])
-                .and_then(|request| request.detail["digest"].as_str())
-                .map(String::from)
-        });
-        let now = current
-            .get_or_insert_with(|| goal.work_dir().ok().and_then(|dir| fingerprints.of(dir)));
-        let fresh = match (now.as_deref(), given) {
-            _ if d["current"] == false => "stale",
-            (Some(now), Some(given)) if now == given => "current",
-            (Some(_), _) => "stale",
-            (None, _) => "unknown",
-        };
-        let findings = d["findings"].as_array().map_or(&[][..], Vec::as_slice);
-        let blocking = findings
-            .iter()
-            .filter(|f| f["severity"] == "blocking")
-            .count();
-        states.push(json!({
-            "review": d["review"], "reviewer": d["reviewer"], "agent": d["agent"],
-            "verdict": d["verdict"], "at": event.at, "blocking": blocking,
-            "advisory": findings.len() - blocking, "current_at_submit": d["current"],
-            "fresh": fresh,
-        }));
-    }
-    states
-}
-
-pub(crate) fn review_hold(
-    goal: &crate::model::Goal,
-    events: &[crate::events::Event],
-) -> Option<String> {
-    if !goal.spec.loop_policy.require_review {
-        return None;
-    }
-    let id = &goal.id;
-    let workers: std::collections::BTreeSet<&str> = events
-        .iter()
-        .filter(|e| matches!(e.kind.as_str(), "assigned" | "correction"))
-        .filter_map(|e| e.detail["agent"].as_str())
-        .collect();
-    let states = review_states(goal, events, &mut Default::default());
-    let mut latest: BTreeMap<&str, &Value> = BTreeMap::new();
-    for state in &states {
-        if let Some(reviewer) = state["reviewer"].as_str() {
-            latest.insert(reviewer, state);
-        }
-    }
-    let text = |state: &Value, key: &str| state[key].as_str().unwrap_or_default().to_string();
-    if let Some(revise) = latest
-        .values()
-        .find(|s| s["fresh"] == "current" && s["verdict"] == "revise")
-    {
-        return Some(format!(
-            "loop.require_review: review {} from {} asks for a revision with {} blocking finding(s); fix them, ask again with hgm review {id} TEXT, then run hgm resume {id}",
-            text(revise, "review"),
-            text(revise, "reviewer"),
-            revise["blocking"]
-        ));
-    }
-    let other_provider = |s: &Value| s["agent"].as_str().is_some_and(|a| !workers.contains(a));
-    if latest
-        .values()
-        .any(|s| s["fresh"] == "current" && s["verdict"] == "approve" && other_provider(s))
-    {
-        return None;
-    }
-    let reason = match states.iter().rev().find(|s| s["verdict"] == "approve") {
-        None => "no reviewer has approved this goal".to_string(),
-        Some(s) if s["fresh"] != "current" => format!(
-            "approving review {} is stale: the work dir changed after it",
-            text(s, "review")
-        ),
-        Some(s) => format!(
-            "approving review {} came from {}, a provider that worked on this goal",
-            text(s, "review"),
-            s["agent"].as_str().unwrap_or("an unknown provider")
-        ),
-    };
-    let workers = if workers.is_empty() {
-        "the worker's".to_string()
-    } else {
-        workers.into_iter().collect::<Vec<_>>().join(", ")
-    };
-    Some(format!(
-        "loop.require_review: {reason}. Start a reviewer on a provider other than {workers} (hgm role start reviewer --agent OTHER) if none runs, ask with hgm review {id} TEXT, then run hgm resume {id}"
-    ))
 }
 
 pub(crate) const REPORT_WORD_BUDGET: usize = 3_000;
@@ -741,103 +456,6 @@ pub(crate) fn report(
 
 #[cfg(test)]
 mod tests {
-    use crate::events::Event;
-    use serde_json::json;
-
-    #[test]
-    fn a_verdict_goes_stale_when_the_work_dir_changes_and_require_review_needs_another_provider()
-    -> anyhow::Result<()> {
-        let workspace = tempfile::tempdir()?;
-        let state = tempfile::tempdir()?;
-        let store = crate::store::Store::new(workspace.path(), state.path())?;
-        std::fs::write(workspace.path().join("a.rs"), "one")?;
-        let goal = store.add(
-            serde_norway::from_str(
-                "objective: o\nacceptance: [a]\nloop: {require_review: true}\n",
-            )?,
-            None,
-        )?;
-        let fingerprint = crate::fingerprint::digest(workspace.path())?;
-        let event = |kind: &str, detail: serde_json::Value| Event::new(&goal.id, kind, detail);
-        let verdict = |review: &str, reviewer: &str, agent: &str, verdict: &str| {
-            let blocking = if verdict == "revise" {
-                json!([{"severity": "blocking", "issue": "fails"}])
-            } else {
-                json!([])
-            };
-            event(
-                "reviewed",
-                json!({"review": review, "reviewer": reviewer, "agent": agent,
-                       "verdict": verdict, "findings": blocking, "current": true,
-                       "fingerprint": fingerprint}),
-            )
-        };
-        let hold = |events: &[Event]| super::review_hold(&goal, events);
-        let mut events = vec![event(
-            "assigned",
-            json!({"task": "work", "agent": "claude"}),
-        )];
-        assert!(
-            hold(&events)
-                .unwrap()
-                .contains("no reviewer has approved this goal")
-        );
-        events.push(verdict("r-1", "reviewer", "claude", "approve"));
-        let same = hold(&events).unwrap();
-        assert!(
-            same.contains("came from claude, a provider that worked on this goal")
-                && same.contains("other than claude")
-                && same.contains(&format!("hgm resume {}", goal.id)),
-            "{same}"
-        );
-        events.push(verdict("r-2", "second", "codex", "approve"));
-        assert_eq!(hold(&events), None);
-        events.push(verdict("r-3", "reviewer", "claude", "revise"));
-        assert!(
-            hold(&events)
-                .unwrap()
-                .contains("review r-3 from reviewer asks for a revision with 1 blocking")
-        );
-        events.pop();
-
-        let states = super::review_states(&goal, &events, &mut Default::default());
-        assert!(states.iter().all(|s| s["fresh"] == "current"), "{states:?}");
-        std::fs::write(workspace.path().join("a.rs"), "changed")?;
-        let states = super::review_states(&goal, &events, &mut Default::default());
-        assert!(states.iter().all(|s| s["fresh"] == "stale"), "{states:?}");
-        assert!(
-            hold(&events)
-                .unwrap()
-                .contains("approving review r-2 is stale")
-        );
-
-        let plain = store.add(
-            serde_norway::from_str("objective: o\nacceptance: [a]\n")?,
-            None,
-        )?;
-        assert_eq!(super::review_hold(&plain, &[]), None);
-        Ok(())
-    }
-
-    #[test]
-    fn the_reviewer_guide_judges_the_diff_and_blocks_only_on_what_it_can_show() {
-        let guide = super::REVIEWER_GUIDE;
-        for rule in [
-            "Judge the artifact and the diff, not the summary.",
-            "Block only on a problem you can show: a command that fails",
-            "or a line that is wrong",
-            "Everything else",
-            "is an\n  advisory finding; hgm keeps advisory findings as follow-ups",
-            "it is shown as stale",
-        ] {
-            assert!(guide.contains(rule), "missing {rule:?}");
-        }
-        assert_eq!(
-            super::RoleKind::Reviewer.commands(),
-            ["show", "review-submit"]
-        );
-    }
-
     #[test]
     fn multi_line_agent_arguments_are_refused_before_launch() {
         let ok = vec![

@@ -213,31 +213,8 @@ pub(crate) fn worker(store: &Store, id: &str, reviewer: &str) -> Result<()> {
         .context("cross-check run already started or unavailable")?;
     let result = dir.join("result.txt");
     let work_dir = std::env::current_dir()?;
-    let mut args: Vec<String> = match reviewer {
-        "codex" => vec![
-            "exec".into(),
-            "--ephemeral".into(),
-            "--sandbox".into(),
-            "read-only".into(),
-            "--skip-git-repo-check".into(),
-            "-C".into(),
-            work_dir.display().to_string(),
-            "-o".into(),
-            result.display().to_string(),
-            "-".into(),
-        ],
-        _ => vec![
-            "-p".into(),
-            "--permission-mode".into(),
-            "dontAsk".into(),
-            "--tools".into(),
-            "Read,Grep,Glob".into(),
-            "--settings".into(),
-            r#"{"disableAllHooks":true}"#.into(),
-            "--no-session-persistence".into(),
-            "--disable-slash-commands".into(),
-        ],
-    };
+    let provider = crate::review_agent::ReviewAgent::try_from_name(reviewer)?;
+    let mut args = provider.read_only_args(&work_dir, &result);
     args.insert(0, reviewer.into());
     let stdout = if reviewer == "codex" {
         dir.join("log.txt")

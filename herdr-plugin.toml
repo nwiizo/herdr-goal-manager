@@ -29,12 +29,6 @@ placement = "tab"
 command = ["/bin/sh", "-c", "exec env HGM_PLUGIN_PANEL=1 ./target/release/hgm --workspace \"$HGM_WORKSPACE\" panel"]
 
 [[panes]]
-id = "runner"
-title = "Goal execution"
-placement = "tab"
-command = ["/bin/sh", "-c", "exec ./target/release/hgm --workspace \"$HGM_WORKSPACE\" --state-dir \"$HGM_STATE_DIR\" herdr-run"]
-
-[[panes]]
 id = "monitor"
 title = "Goal watch"
 placement = "tab"

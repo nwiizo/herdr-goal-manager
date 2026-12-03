@@ -1,0 +1,32 @@
+#!/bin/sh
+# Complete a Core job before returning its dispatch receipt in integration tests.
+set -eu
+case "$1" in
+    ls)
+        printf '{"terminals":['
+        sep=
+        for record in "$HOME"/hc-"${HC_SESSION:-default}"-*.json; do
+            test -f "$record" || continue
+            printf '%s' "$sep"
+            cat "$record"
+            sep=,
+        done
+        printf ']}\n'
+        exit ;;
+    events)
+        test -p "$HOME/core-events" || exit 1
+        printf 'connected\n' >> "$HOME/subscriptions"
+        exec cat "$HOME/core-events" ;;
+    attach) printf '%s %s\n' "$HC_SESSION" "$3" > "$HOME/attached"; exit ;;
+    run) ;;
+    *) exit 1 ;;
+esac
+while [ "$1" != -- ]; do
+    if [ "$1" = --name ]; then shift; name=$1; fi
+    shift
+done
+shift
+code=0
+HC_TERMINAL_ID=t7 "$@" >&2 || code=$?
+printf '{"address":"t7","name":"%s","state":"finished","exit_code":%s}\n' "$name" "$code" > "$HOME/hc-${HC_SESSION:-default}-$name.json"
+printf '{"address":"t7"}\n'

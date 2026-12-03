@@ -184,6 +184,29 @@ pub(crate) fn print_status_rows(rows: &[serde_json::Value], json_output: bool) -
                     )
                 })
                 .unwrap_or_default();
+            let mut core = String::new();
+            if let Some(decision) = row["decision"].as_str() {
+                core.push_str(&format!("\n  Decision: {decision}"));
+            }
+            if let Some(jobs) = row["core_jobs"].as_array() {
+                for j in jobs
+                    .iter()
+                    .filter(|j| j["state"] == "live")
+                    .chain(jobs.last().filter(|j| j["state"] != "live"))
+                {
+                    let state = text(j, "state");
+                    let report = j["status"]
+                        .as_str()
+                        .map(|s| format!(" ({s})"))
+                        .unwrap_or_default();
+                    core.push_str(&format!(
+                        "\n  {}: {state}{report} · hgm follow {} --job {}",
+                        text(j, "operation"),
+                        text(row, "id"),
+                        text(j, "name")
+                    ));
+                }
+            }
             let native = row
                 .get("native_goal")
                 .map(|native| format!("\n  native goal: {}", crate::cli::native_text(native)))
@@ -197,7 +220,7 @@ pub(crate) fn print_status_rows(rows: &[serde_json::Value], json_output: bool) -
                 .map(|review| format!("\n  review: {}", crate::packet::review_line(review)))
                 .unwrap_or_default();
             format!(
-                "{} — {}\n  Next: {} · {}/{} tasks · {}{run}{idle}{native}{manager}{review}{waiting}",
+                "{} — {}\n  Next: {} · {}/{} tasks · {}{run}{idle}{native}{manager}{review}{waiting}{core}",
                 text(row, "objective"),
                 text(row, "status"),
                 text(row, "next_action"),
@@ -319,7 +342,7 @@ fn next_step(goal: &Goal) -> String {
         }
         _ => match open_task {
             Some(task) => format!(
-                "send task {task} with hgm send --goal {id} --task {task} TEXT; when it is done, hgm complete {id} {task} --evidence TEXT"
+                "finish task {task}, then record the result with hgm complete {id} {task} --evidence TEXT"
             ),
             None if goal.status == GoalStatus::Ready => format!("hgm run {id}"),
             None => format!("hgm resume {id}"),

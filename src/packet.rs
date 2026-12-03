@@ -300,7 +300,7 @@ pub(crate) fn build(store: &Store, goal: &Goal) -> Result<Value> {
             _ => {}
         }
     }
-    let reviews = crate::roles::review_states(goal, &events, &mut fingerprints);
+    let reviews = crate::review::review_states(goal, &events, &mut fingerprints);
     for review in reviews.iter().filter(|r| r["fresh"] != "current") {
         let at = serde_json::from_value(review["at"].clone()).ok();
         let name = review["review"].as_str().unwrap_or_default();

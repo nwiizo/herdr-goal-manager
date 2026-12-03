@@ -879,7 +879,7 @@ impl Goal {
             }
         }
     }
-    pub fn recover(&mut self, resume: bool) -> Result<()> {
+    pub fn ensure_runnable(&self, resume: bool) -> Result<()> {
         ensure!(
             !matches!(self.status, GoalStatus::Completed | GoalStatus::Cancelled),
             "terminal goals cannot resume"
@@ -889,6 +889,10 @@ impl Goal {
             "goal is {:?}; inspect it, then use resume",
             self.status
         );
+        Ok(())
+    }
+    pub fn recover(&mut self, resume: bool) -> Result<()> {
+        self.ensure_runnable(resume)?;
         self.interrupt_attempts();
         self.control = Control::Run;
         self.status = GoalStatus::Running;

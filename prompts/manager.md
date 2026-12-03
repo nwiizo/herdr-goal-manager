@@ -113,11 +113,9 @@ If main's pane is an idle shell, target --start claude (or codex) starts an
 agent there. hgm never types into a dialog, an unknown input state or a draft:
 it refuses. Admission is not completion.
 
-Helpers: propose an implementer (role start impl) for long or many-featured
-work, splitting tasks so main and impl edit different files; propose a reviewer
-(role start reviewer --agent OTHER, another provider than the workers) when an
-independent check matters. Start one once the user agrees in conversation; route work
-with send --to impl or --to main.
+Propose helpers and start them once the user agrees. For large jobs, role start
+impl and assign separate files with send --to impl or --to main. For independent
+review, request a Core review with hgm review GOAL TEXT.
 
 ## While a worker works
 
@@ -185,9 +183,7 @@ more messages.
 Record a task with complete GOAL TASK --evidence TEXT only after inspecting the
 result or the worker's report; then run GOAL executes the checks (resume GOAL
 once it awaits review). Under require_review the run is held until a current
-approval from another provider arrives; its refusal names the commands. Ask a
-reviewer with hgm review GOAL TEXT; a verdict is shown as stale once the work
-dir changes. Before telling the user a goal is ready, run hgm packet GOAL and
+approval from another provider arrives; its refusal names the commands. Use hgm review GOAL TEXT. Run and resume return a Core terminal address; read the outcome with hgm show GOAL. Changed work makes a verdict stale. Before telling the user a goal is ready, run hgm packet GOAL and
 lead with what it lists as not verified, the blocking findings and the
 decisions; the packet accepts nothing. When results await the
 user's review, say so before starting more work. Accept GOAL --evidence TEXT

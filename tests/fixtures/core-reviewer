@@ -1,0 +1,27 @@
+#!/bin/sh
+# Controlled Claude/Codex reviewer for CLI and isolated Core lifecycle tests.
+# Invoke as claude or codex with HGM's non-interactive arguments and stdin.
+set -eu
+result=/dev/stdout
+case "${0##*/}" in
+    codex)
+        test "$1" = exec
+        while [ "$1" != -o ]; do shift; done
+        result=$2
+        ;;
+    claude)
+        test "$1" = -p
+        ;;
+    *) exit 2 ;;
+esac
+prompt=$(cat)
+case "$prompt" in
+    *"Check invalid output"*) printf 'not a verdict\n' > "$result" ;;
+    *"Check after edit"*)
+        while [ ! -f report.txt ]; do sleep 0.1; done
+        printf '{"verdict":"approve","findings":[]}\n' > "$result"
+        ;;
+    *"Check blocking"*) printf '%s\n' '{"verdict":"revise","findings":[{"severity":"blocking","where":"src/a.rs:3","issue":"panics on empty input","evidence":"cargo test empty fails"},{"severity":"advisory","where":"README.md","issue":"example is dated","evidence":""}]}' > "$result" ;;
+    *"Check readability"*) printf '{"verdict":"approve","findings":[]}\n' > "$result" ;;
+    *) exit 2 ;;
+esac

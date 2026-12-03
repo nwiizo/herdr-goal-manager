@@ -355,14 +355,20 @@ impl Config {
         );
         Ok(())
     }
-    pub(crate) fn guide(&self) -> String {
-        let mut guide = self
-            .guide
-            .clone()
-            .unwrap_or_else(|| BUILTIN_GUIDE.to_string());
-        if self.factory_enabled() {
+    pub(crate) fn guide(&self, pinned: bool) -> String {
+        let mut guide = self.guide.clone().unwrap_or_else(|| {
+            if pinned {
+                BUILTIN_GUIDE
+            } else {
+                include_str!("../prompts/core-manager.md")
+            }
+            .to_owned()
+        });
+        if self.factory_enabled() && pinned {
             guide += "\n\n";
             guide += FACTORY_GUIDE.trim_end();
+        } else if self.factory_enabled() {
+            guide += "\n\nUse hgm queue list to inspect queued contracts. The pinned manager handles hgm queue next.";
         }
         for (path, text) in &self.guide_append {
             guide += &format!(
@@ -538,17 +544,11 @@ mod tests {
     fn each_guide_stays_within_its_word_budget() {
         const MANAGER: usize = 2_135;
         const IMPL: usize = 300;
-        const REVIEWER: usize = 340;
         const FACTORY: usize = 320;
         let words = |text: &str| text.split_whitespace().count();
         for (name, guide, budget) in [
             ("manager", BUILTIN_GUIDE, MANAGER),
             ("impl", crate::roles::RoleKind::Impl.guide(), IMPL),
-            (
-                "reviewer",
-                crate::roles::RoleKind::Reviewer.guide(),
-                REVIEWER,
-            ),
             ("factory", FACTORY_GUIDE, FACTORY),
         ] {
             assert!(
@@ -562,10 +562,10 @@ mod tests {
     #[test]
     fn the_factory_guide_joins_only_in_factory_mode() {
         let off = Config::default();
-        assert_eq!(off.guide(), BUILTIN_GUIDE);
+        assert_eq!(off.guide(true), BUILTIN_GUIDE);
         let mut on = Config::default();
         on.factory.enabled = Some(true);
-        let guide = on.guide();
+        let guide = on.guide(true);
         assert!(guide.starts_with(BUILTIN_GUIDE));
         for rule in [
             "hgm queue next",

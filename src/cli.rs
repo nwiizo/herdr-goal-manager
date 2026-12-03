@@ -12,7 +12,7 @@ use std::{io::Write, path::PathBuf};
 #[command(
     name = "hgm",
     version,
-    about = "Manage goals, evidence, and human/command work in Herdr"
+    about = "Start a coding agent to carry a goal through implementation and verification"
 )]
 pub(crate) struct Cli {
     /// Workspace for this goal; Git is optional
@@ -24,7 +24,7 @@ pub(crate) struct Cli {
     /// Emit machine-readable JSON
     #[arg(long, global = true)]
     pub json: bool,
-    /// add, confirm, complete, run and resume print the whole goal, not the short result
+    /// Print the whole goal after add, confirm and complete
     #[arg(long, global = true)]
     pub verbose: bool,
     #[command(subcommand)]
@@ -33,7 +33,7 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Action {
-    /// Talk to an ordinary agent; this is the default entrypoint
+    /// Start the interactive coding agent (default); optionally select its provider and model
     Manager {
         #[arg(long, value_enum)]
         agent: Option<crate::manager::Provider>,
@@ -66,8 +66,21 @@ pub(crate) enum Action {
         #[arg(long)]
         finished: bool,
     },
+    /// Reopen a Core job by goal, or read the evidence when its terminal has finished
+    Follow {
+        id: String,
+        /// Select a particular run or review by its request name
+        #[arg(long)]
+        job: Option<String>,
+    },
     /// Show this tab's outcomes and the next useful action
     Status {
+        /// Update changed snapshots from Core events until interrupted
+        #[arg(long)]
+        watch: bool,
+        /// Show only goals requiring a decision or recovery
+        #[arg(long)]
+        needs_me: bool,
         /// Include goals registered from other tabs of this folder
         #[arg(long)]
         all: bool,
@@ -161,7 +174,7 @@ pub(crate) enum Action {
         #[arg(long)]
         user_approval: Option<String>,
     },
-    /// Start, list or stop helper agents (impl, reviewer) pinned next to main
+    /// Start, list or stop implementation helpers pinned next to main
     Role {
         #[command(subcommand)]
         action: RoleAction,
@@ -171,25 +184,17 @@ pub(crate) enum Action {
         #[command(subcommand)]
         action: CheckoutAction,
     },
-    /// Ask a reviewer role to judge the current result against the contract
+    /// Start a read-only review in Herdr Core and return its terminal address
     Review {
         id: String,
         /// What to review: files, diff command, the risky part (up to 400 words)
         text: String,
-        #[arg(long, default_value = "reviewer")]
-        reviewer: String,
-    },
-    /// (reviewer role) Submit the verdict for a review request
-    ReviewSubmit {
-        id: String,
-        #[arg(long)]
-        review: String,
+        /// Provider (default: an installed provider that did not work on this goal)
         #[arg(long, value_enum)]
-        verdict: crate::roles::Verdict,
-        /// JSON array of findings, or - for stdin
-        #[arg(long, default_value = "-")]
-        findings: PathBuf,
+        agent: Option<crate::review_agent::ReviewAgent>,
     },
+    #[command(hide = true)]
+    CoreReviewWorker { id: String, review: String },
     /// (worker) Report progress, completion or a question to the manager, as
     /// text or a file; kept in full on the timeline, in log and the packet
     Report {
@@ -356,9 +361,9 @@ pub(crate) enum Action {
     },
     /// Inspect acceptance criteria, tasks, attempts, and verification evidence
     Show { id: String },
-    /// Plan and run eligible work; stop for manual tasks or human acceptance
+    /// Start eligible work in Herdr Core and return its terminal address
     Run(RunArgs),
-    /// Continue unfinished work after inspecting partial effects
+    /// Resume unfinished work in Herdr Core and return its terminal address
     Resume(RunArgs),
     /// Interrupt current work while retaining progress
     Pause { id: String },
@@ -398,20 +403,110 @@ pub(crate) enum Action {
         dir: Option<PathBuf>,
     },
     #[command(hide = true)]
-    HerdrRun,
+    CoreRunWorker {
+        #[arg(value_enum)]
+        operation: RunOperation,
+        #[command(flatten)]
+        args: RunArgs,
+        #[arg(long)]
+        if_updated_at: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum RunOperation {
+    Run,
+    Resume,
 }
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct RunArgs {
     pub id: String,
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = Self::TIMEOUT, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: u64,
     /// Lifetime limit per task and planning stage, including interrupted attempts
-    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
+    #[arg(long, default_value_t = Self::ATTEMPTS, value_parser = clap::value_parser!(u32).range(1..=100))]
     pub max_attempts: u32,
     /// Lifetime limit for automatic acceptance-check repairs
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=100))]
+    #[arg(long, default_value_t = Self::REPAIRS, value_parser = clap::value_parser!(u32).range(0..=100))]
     pub max_repairs: u32,
+}
+
+impl RunArgs {
+    const TIMEOUT: u64 = 600;
+    const ATTEMPTS: u32 = 3;
+    const REPAIRS: u32 = 2;
+
+    pub(crate) fn for_goal(id: String) -> Self {
+        Self {
+            id,
+            timeout: Self::TIMEOUT,
+            max_attempts: Self::ATTEMPTS,
+            max_repairs: Self::REPAIRS,
+        }
+    }
+
+    pub(crate) async fn dispatch_core(
+        &self,
+        store: &Store,
+        operation: &str,
+        json: bool,
+    ) -> Result<()> {
+        let goal = store.load(&self.id)?;
+        goal.ensure_runnable(operation == "resume")?;
+        let name = format!("job-{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        let cwd = goal.work_dir()?;
+        let location = crate::herdr_core::Location::current()?;
+        store.record(
+            &self.id,
+            "core_execution_requested",
+            serde_json::json!({
+                "operation":operation, "name":name,"core":location
+            }),
+        )?;
+        let launch = location
+            .launch(
+                store,
+                cwd,
+                &name,
+                &[
+                    "core-run-worker",
+                    operation,
+                    &self.id,
+                    "--timeout",
+                    &self.timeout.to_string(),
+                    "--max-attempts",
+                    &self.max_attempts.to_string(),
+                    "--max-repairs",
+                    &self.max_repairs.to_string(),
+                    "--if-updated-at",
+                    &goal.updated_at.to_rfc3339(),
+                ],
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "inspect hc get {name} and hgm show {} before retrying",
+                    self.id
+                )
+            })?;
+        let response = serde_json::json!({"goal":self.id,"operation":operation,"status":"requested","terminal":launch,"name":name,"core":location});
+        store
+            .record(&self.id, "core_execution_dispatched", response.clone())
+            .with_context(|| {
+                format!("Core started terminal {launch} but HGM could not save its address")
+            })?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        } else {
+            println!(
+                "Requested {operation} for {} in Core terminal {launch}. Follow with hgm follow {}.",
+                self.id, self.id
+            );
+        }
+
+        Ok(())
+    }
 }
 
 fn overview(store: &Store, all: bool, json: bool) -> Result<()> {
@@ -469,7 +564,7 @@ fn show(store: &Store, goal: &Goal, json: bool) -> Result<()> {
         .map(|state| state.view());
     let events = store.events(&goal.id)?;
     let mut fingerprints = crate::fingerprint::Fingerprints::default();
-    let reviews = crate::roles::review_states(goal, &events, &mut fingerprints);
+    let reviews = crate::review::review_states(goal, &events, &mut fingerprints);
     let earlier: Vec<String> = crate::packet::check_states(goal, &events, &mut fingerprints)
         .iter()
         .filter(|c| c["result"] == "passed" && c["state"] == "stale")
@@ -555,6 +650,73 @@ pub(crate) fn native_text(native: &serde_json::Value) -> String {
         _ => "not set".into(),
     }
 }
+pub(crate) async fn status(
+    store: &Store,
+    all: bool,
+    finished: bool,
+    watch: bool,
+    needs_me: bool,
+    json_output: bool,
+) -> Result<()> {
+    let mut changes = crate::core_jobs::Changes::new();
+    let mut previous = None;
+    loop {
+        let (goals, hidden) = without_finished(visible_goals(store, all)?, finished || json_output);
+        let factory = crate::factory::Factory::load(store)?;
+        let mut rows = status_rows(store, &goals, factory.as_ref())?;
+        let core = crate::core_jobs::Snapshot::load(store, &goals).await?;
+        for (row, goal) in rows.iter_mut().zip(&goals) {
+            let jobs = &core.jobs[&goal.id];
+            if !jobs.is_empty() {
+                row["core_jobs"] = serde_json::to_value(jobs)?;
+            }
+            if let Some(decision) = crate::core_jobs::decision(goal, jobs) {
+                row["decision"] = decision.into();
+            }
+        }
+        if needs_me {
+            rows.retain(|row| row["decision"].is_string());
+        }
+        // Elapsed counters advance even when nobody needs a new update.
+        let mut visible_changes = rows.clone();
+        for row in &mut visible_changes {
+            if let Some(attention) = row["attention"].as_object_mut() {
+                for key in [
+                    "idle_total_secs",
+                    "idle_longest_secs",
+                    "awaiting_review_secs",
+                ] {
+                    attention.remove(key);
+                }
+            }
+            if let Some(idle) = row["idle"].as_object_mut() {
+                idle.remove("secs");
+            }
+        }
+        let current = (visible_changes, hidden);
+        if previous.as_ref() != Some(&current) {
+            if watch && json_output {
+                println!("{}", serde_json::to_string(&rows)?);
+            } else if needs_me && rows.is_empty() && !json_output {
+                println!("No goals need your decision.");
+            } else if rows.is_empty() && hidden > 0 && !json_output {
+                println!("{}", hidden_line("status", hidden));
+            } else {
+                crate::view::print_status_rows(&rows, json_output)?;
+                if hidden > 0 && !needs_me && !json_output {
+                    println!("{}", hidden_line("status", hidden));
+                }
+            }
+            previous = Some(current);
+        }
+        if !watch {
+            return Ok(());
+        }
+        changes.subscribe(&core);
+        changes.wait().await;
+    }
+}
+
 fn status_rows(
     store: &Store,
     goals: &[Goal],
@@ -570,7 +732,7 @@ fn status_rows(
     let mut fingerprints = crate::fingerprint::Fingerprints::default();
     for (row, goal) in rows.iter_mut().zip(goals) {
         let events = store.events(&goal.id)?;
-        if let Some(review) = crate::roles::review_states(goal, &events, &mut fingerprints).pop() {
+        if let Some(review) = crate::review::review_states(goal, &events, &mut fingerprints).pop() {
             row["review"] = review;
         }
         if let Some(stretch) = idle.get(&goal.id)
@@ -664,9 +826,16 @@ impl Cli {
         Store::new(&self.workspace, &self.state_root()?)
     }
     pub async fn execute(&self) -> Result<()> {
-        let default_action = Action::Manager {
-            agent: None,
-            model: None,
+        let default_action = if self.json {
+            Action::List {
+                all: true,
+                finished: true,
+            }
+        } else {
+            Action::Manager {
+                agent: None,
+                model: std::env::var("HGM_MODEL").ok(),
+            }
         };
         let action = self.action.as_ref().unwrap_or(&default_action);
         if matches!(action, Action::HerdrOpen | Action::HerdrBoard) {
@@ -702,23 +871,15 @@ impl Cli {
                     action,
                     Action::Show { .. }
                         | Action::Report { .. }
-                        | Action::ReviewSubmit { .. }
                         | Action::Decision { .. }
                         | Action::FollowUp { .. }
                 ),
-                "the {role} role may only run show, report, review-submit, decision or follow-up"
+                "the {role} role may only run show, report, decision or follow-up"
             );
         }
         match action {
             Action::Manager { agent, model } => {
-                let factory = crate::config::load(&store.workspace)?.factory_enabled();
-                crate::manager::launch(
-                    &store,
-                    *agent,
-                    model.as_deref(),
-                    &command_reference(factory),
-                )
-                .await?
+                crate::manager::launch(&store, *agent, model.as_deref()).await?
             }
             Action::Brief { save } => {
                 let scope = crate::supervision::origin_terminal(&store)?;
@@ -737,7 +898,9 @@ impl Cli {
             Action::Config { guide } => {
                 let config = crate::config::load(&store.workspace)?;
                 if *guide {
-                    println!("{}", config.guide());
+                    let pinned = std::env::var_os("HGM_ORIGIN_JSON").is_some()
+                        || crate::supervision::origin_terminal(&store)?.is_some();
+                    println!("{}", config.guide(pinned));
                 } else {
                     let mut value = serde_json::to_value(&config)?;
                     value["user_config"] = serde_json::json!(crate::config::user_path());
@@ -787,19 +950,16 @@ impl Cli {
                     }
                 }
             }
-            Action::Status { all, finished } => {
-                let factory = crate::factory::Factory::load(&store)?;
-                let (goals, hidden) =
-                    without_finished(visible_goals(&store, *all)?, *finished || self.json);
-                let rows = status_rows(&store, &goals, factory.as_ref())?;
-                if rows.is_empty() && hidden > 0 {
-                    println!("{}", hidden_line("status", hidden));
-                } else {
-                    crate::view::print_status_rows(&rows, self.json)?;
-                    if hidden > 0 {
-                        println!("{}", hidden_line("status", hidden));
-                    }
-                }
+            Action::Follow { id, job } => {
+                crate::core_jobs::follow(&store, id, job.as_deref(), self.json).await?
+            }
+            Action::Status {
+                all,
+                finished,
+                watch,
+                needs_me,
+            } => {
+                status(&store, *all, *finished, *watch, *needs_me, self.json).await?;
             }
             Action::Log { id, since, all } => {
                 let since = since.as_deref().map(crate::events::since).transpose()?;
@@ -1004,29 +1164,12 @@ impl Cli {
                 };
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
-            Action::Review { id, text, reviewer } => println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &crate::roles::request_review(&store, id, reviewer, text).await?
-                )?
-            ),
-            Action::ReviewSubmit {
-                id,
-                review,
-                verdict,
-                findings,
-            } => {
-                let mut text = String::new();
-                if findings == std::path::Path::new("-") {
-                    use std::io::Read;
-                    std::io::stdin().take(262_144).read_to_string(&mut text)?;
-                } else {
-                    text = std::fs::read_to_string(findings)
-                        .with_context(|| format!("read {}", findings.display()))?;
-                }
-                let result =
-                    crate::roles::submit_review(&store, id, review, *verdict, &text).await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
+            Action::Review { id, text, agent } => {
+                let response = crate::core_review::start(&store, id, text, *agent).await?;
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            }
+            Action::CoreReviewWorker { id, review } => {
+                crate::core_review::work(&store, id, review).await?
             }
             Action::Report {
                 id,
@@ -1255,12 +1398,29 @@ impl Cli {
                 );
             }
             Action::Run(args) | Action::Resume(args) => {
+                let operation = if matches!(action, Action::Resume(_)) {
+                    "resume"
+                } else {
+                    "run"
+                };
+                args.dispatch_core(&store, operation, self.json).await?;
+            }
+            Action::CoreRunWorker {
+                operation,
+                args,
+                if_updated_at,
+            } => {
+                ensure!(
+                    std::env::var_os("HC_TERMINAL_ID").is_some(),
+                    "worker must run inside a Core terminal"
+                );
                 let result = runner::run(
                     &store,
                     &args.id,
                     &CommandExecutor,
                     Options {
-                        resume: matches!(action, Action::Resume(_)),
+                        resume: *operation == RunOperation::Resume,
+                        if_updated_at: *if_updated_at,
                         timeout_secs: args.timeout,
                         max_attempts: args.max_attempts as usize,
                         max_repairs: args.max_repairs as usize,
@@ -1295,7 +1455,6 @@ impl Cli {
             }
             Action::Queue { action } => queue(&store, action, self.json).await?,
             Action::Panel => crate::herdr::panel(&store).await?,
-            Action::HerdrRun => crate::herdr::run_pane(&store).await?,
             Action::HerdrOpen | Action::HerdrBoard | Action::PluginFolder { .. } => {
                 unreachable!("handled before workspace resolution")
             }
@@ -1305,14 +1464,7 @@ impl Cli {
 }
 
 pub(crate) fn command_reference(factory: bool) -> String {
-    const NOT_FOR_MANAGER: [&str; 6] = [
-        "manager",
-        "panel",
-        "herdr-open",
-        "herdr-board",
-        "herdr-run",
-        "queue",
-    ];
+    const NOT_FOR_MANAGER: [&str; 5] = ["manager", "panel", "herdr-open", "herdr-board", "queue"];
     let mut lines = vec![
         "## hgm command reference".to_string(),
         "Complete for this build. Run these directly; do not run --help to rediscover them. Add --json for machine-readable output.".into(),
@@ -1456,7 +1608,7 @@ async fn queue(store: &Store, action: &QueueAction, json: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else {
             println!(
-                "Queue item {} (agreed {} ago) is now goal {}; send its first assignment with hgm send --goal {} --task TASK",
+                "Queue item {} (agreed {} ago) is now goal {}; start it with hgm run {}",
                 next.id,
                 view["agreement_age"].as_str().unwrap_or_default(),
                 goal.id,
@@ -1539,10 +1691,10 @@ pub(crate) enum RoleAction {
     Start {
         #[arg(value_enum)]
         kind: crate::roles::RoleKind,
-        /// Role name (default: impl or reviewer)
+        /// Role name (default: impl)
         #[arg(long)]
         name: Option<String>,
-        /// Provider; defaults to main's (prefer another one for reviewers)
+        /// Provider; defaults to main's
         #[arg(long, value_enum)]
         agent: Option<crate::manager::Provider>,
         #[arg(long)]

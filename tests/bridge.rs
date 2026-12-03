@@ -36,6 +36,17 @@ impl Bridge {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::copy(bin.join("codex"), bin.join("copilot")).unwrap();
+        let core = root.path().join("core-bin");
+        std::fs::create_dir(&core).unwrap();
+        for (name, source) in [
+            ("hc", include_str!("fixtures/hc")),
+            ("claude", include_str!("fixtures/core-reviewer")),
+            ("codex", include_str!("fixtures/core-reviewer")),
+        ] {
+            let path = core.join(name);
+            std::fs::write(&path, source).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut value = Self {
             root,
             workspace,
@@ -78,6 +89,21 @@ impl Bridge {
             .env("HGM_ORIGIN_JSON",json!({"pane":"w1:p1","tab":"w1:t1","terminal":"original","agent":"codex","session":{"value":"worker"}}).to_string())
             .current_dir(&self.workspace).arg("--workspace").arg(&self.workspace)
             .arg("--state-dir").arg(&self.state).arg("--json").args(args);
+        if args.first() == Some(&"review") {
+            command.env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    self.root.path().join("core-bin").display()
+                ),
+            );
+        }
+        if let ["core-run-worker", _, id, ..] = args {
+            command
+                .env("HC_TERMINAL_ID", "t7")
+                .arg("--if-updated-at")
+                .arg(self.ok(&["show", id])["updated_at"].as_str().unwrap());
+        }
         command
     }
     fn call(&self, args: &[&str]) -> Output {
@@ -1882,7 +1908,11 @@ fn a_goal_checkout_is_a_herdr_worktree_where_work_and_checks_run() {
 
     git(&repo, &["branch", "taken"]);
     let taken = add_file(&bridge, spec("taken", &root.join("unused")));
-    refused_with(&bridge, &["run", &taken], "confirm the goal");
+    refused_with(
+        &bridge,
+        &["core-run-worker", "run", &taken],
+        "confirm the goal",
+    );
     assert_eq!(bridge.ok(&["show", &taken])["status"], "ready");
     let refused = bridge.call(&["confirm", &taken, "--evidence", "User: go"]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -1958,7 +1988,10 @@ fn a_goal_checkout_is_a_herdr_worktree_where_work_and_checks_run() {
         "{sent}"
     );
     bridge.ok(&["complete", &goal, "work", "--evidence", "Copy fixed"]);
-    assert_eq!(bridge.ok(&["run", &goal])["status"], "ready_for_review");
+    assert_eq!(
+        bridge.ok(&["core-run-worker", "run", &goal])["status"],
+        "ready_for_review"
+    );
     let ran_in = std::fs::read_to_string(checkout.join("where.txt")).unwrap();
     assert_eq!(
         std::fs::canonicalize(ran_in.trim()).unwrap(),
@@ -1992,7 +2025,7 @@ fn a_goal_checkout_is_a_herdr_worktree_where_work_and_checks_run() {
             .iter()
             .any(|k| k == "checkout_removed")
     );
-    let resumed = bridge.call(&["resume", &goal]);
+    let resumed = bridge.call(&["core-run-worker", "resume", &goal]);
     let stderr = String::from_utf8_lossy(&resumed.stderr);
     assert!(
         !resumed.status.success() && stderr.contains("was removed with hgm checkout remove"),
@@ -2129,7 +2162,7 @@ fn start_role(bridge: &Bridge, kind: &str, pane: &str, agent: &str) -> Value {
         &json!({"result":{"panes":panes,"agents":panes}}).to_string(),
     );
     bridge.write("manager.screen", "Ready\n❯ ");
-    bridge.ok(&["role", "start", kind, "--agent", agent])
+    bridge.ok(&["role", "start", "impl", "--name", kind, "--agent", agent])
 }
 
 fn two_task_goal(bridge: &Bridge) -> String {
@@ -2228,7 +2261,7 @@ fn codex_and_copilot_roles_start_with_single_line_arguments() {
     let codex = start_role(&bridge, "impl", "w1:p5", "codex");
     assert_eq!(codex["agent"], "codex");
     assert_eq!(
-        start_role(&bridge, "reviewer", "w1:p6", "copilot")["agent"],
+        start_role(&bridge, "docs", "w1:p6", "copilot")["agent"],
         "copilot"
     );
     let launched = std::fs::read_to_string(bridge.root.path().join("started.txt")).unwrap();
@@ -2256,7 +2289,9 @@ fn a_role_that_never_starts_closes_its_tab_and_one_that_runs_is_not_started_twic
         &json!({"result":{"root_pane":{"pane_id":"w1:p6","tab_id":"w1:t6"},"tab":{"tab_id":"w1:t6"}}})
             .to_string(),
     );
-    let failed = bridge.call(&["role", "start", "reviewer", "--agent", "copilot"]);
+    let failed = bridge.call(&[
+        "role", "start", "impl", "--name", "docs", "--agent", "copilot",
+    ]);
     assert!(!failed.status.success());
     let message = String::from_utf8_lossy(&failed.stderr);
     assert!(
@@ -2270,107 +2305,12 @@ fn a_role_that_never_starts_closes_its_tab_and_one_that_runs_is_not_started_twic
         1
     );
     std::fs::remove_file(bridge.root.path().join("fail-start")).unwrap();
-    start_role(&bridge, "reviewer", "w1:p6", "claude");
-    let again = bridge.call(&["role", "start", "reviewer", "--agent", "claude"]);
+    start_role(&bridge, "docs", "w1:p6", "claude");
+    let again = bridge.call(&[
+        "role", "start", "impl", "--name", "docs", "--agent", "claude",
+    ]);
     assert!(!again.status.success());
-    assert!(String::from_utf8_lossy(&again.stderr).contains("reviewer already runs in pane w1:p6"));
-}
-
-#[test]
-fn reviews_are_requested_from_a_reviewer_and_recorded_apart_from_work() {
-    let bridge = Bridge::new();
-    let goal = two_task_goal(&bridge);
-    start_role(&bridge, "impl", "w1:p5", "claude");
-    start_role(&bridge, "reviewer", "w1:p6", "claude");
-    let launched = std::fs::read_to_string(bridge.root.path().join("started.txt")).unwrap();
-    assert!(launched.contains("Bash(hgm review-submit:*)"));
-    assert!(
-        !bridge
-            .call(&["review", &goal, "--reviewer", "impl", "x"])
-            .status
-            .success()
-    );
-    let requested = bridge.ok(&["review", &goal, "Check summary.json against the acceptance"]);
-    let review = requested["review"].as_str().unwrap().to_string();
-    let sent = std::fs::read_to_string(bridge.root.path().join("sent.txt")).unwrap();
-    assert!(
-        sent.contains(&format!("w1:p6\nReview request {review}")),
-        "{sent}"
-    );
-    assert!(sent.contains("hgm review-submit"));
-
-    let submit = |role: &str, verdict: &str, findings: &str| {
-        let mut child = bridge
-            .command(&[
-                "review-submit",
-                &goal,
-                "--review",
-                &review,
-                "--verdict",
-                verdict,
-            ])
-            .env("HGM_ROLE", role)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(findings.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let blocking = r#"[{"severity":"blocking","where":"summary.json","issue":"total excludes tax","evidence":"1760 != 1936"}]"#;
-    assert!(!submit("impl", "revise", blocking).status.success());
-    assert!(!submit("reviewer", "approve", blocking).status.success());
-    bridge.write("manager.screen", "› ");
-    let output = std::thread::scope(|scope| {
-        let first = scope.spawn(|| submit("reviewer", "revise", blocking));
-        let second = submit("reviewer", "revise", blocking);
-        let first = first.join().unwrap();
-        assert_ne!(
-            first.status.success(),
-            second.status.success(),
-            "exactly one submission must succeed"
-        );
-        if first.status.success() {
-            first
-        } else {
-            second
-        }
-    });
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let notified = std::fs::read_to_string(bridge.root.path().join("notified.txt")).unwrap();
-    assert!(notified.contains("Review arrived"), "{notified}");
-    let sent = std::fs::read_to_string(bridge.root.path().join("sent.txt")).unwrap();
-    assert!(
-        sent.contains(&format!(
-            "w1:p2\nGoal Manager observation for {goal}: review {review}"
-        )),
-        "{sent}"
-    );
-    assert!(
-        !submit("reviewer", "revise", blocking).status.success(),
-        "submitted twice"
-    );
-    let log = bridge.ok(&["log", &goal]);
-    let reviewed = log
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["kind"] == "reviewed")
-        .unwrap();
-    assert_eq!(reviewed["detail"]["verdict"], "revise");
-    assert_eq!(reviewed["detail"]["current"], true);
-    assert_eq!(reviewed["detail"]["reviewer"], "reviewer");
-    assert!(!kinds(&bridge, &goal).iter().any(|k| k == "assigned"));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("docs already runs in pane w1:p6"));
 }
 
 #[test]
@@ -2387,7 +2327,7 @@ fn require_review_holds_run_until_another_provider_approves_the_current_state() 
     bridge.ok(&["send", "--goal", &goal, "--task", "work", "Build it"]);
     bridge.ok(&["complete", &goal, "work", "--evidence", "Inspected lib.rs"]);
     let held = |command: &str| {
-        let output = bridge.call(&[command, &goal]);
+        let output = bridge.call(&["core-run-worker", command, &goal]);
         assert!(!output.status.success(), "{command} moved it to review");
         let shown = bridge.ok(&["show", &goal]);
         assert_eq!(shown["status"], "needs_input");
@@ -2408,60 +2348,16 @@ fn require_review_holds_run_until_another_provider_approves_the_current_state() 
             .is_empty()
     );
 
-    let review_by = |reviewer: &str, verdict: &str| {
-        let prompt = if reviewer == "reviewer" {
-            "› "
-        } else {
-            "Ready\n❯ "
-        };
-        bridge.write("manager.screen", prompt);
-        let review =
-            bridge.ok(&["review", &goal, "--reviewer", reviewer, "Check lib.rs"])["review"]
-                .as_str()
-                .unwrap()
-                .to_string();
-        let args = [
-            "review-submit",
-            &goal,
-            "--review",
-            &review,
-            "--verdict",
-            verdict,
-        ];
-        let output = as_role_with_input(&bridge, reviewer, &args, "[]");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        review
+    let review_by = |agent: Option<&str>| {
+        let mut args = vec!["review", &goal, "Check readability"];
+        if let Some(agent) = agent {
+            args.extend(["--agent", agent]);
+        }
+        bridge.ok(&args)["review"].as_str().unwrap().to_string()
     };
-    start_role(&bridge, "reviewer", "w1:p6", "codex");
-    let same = review_by("reviewer", "approve");
+    let same = review_by(Some("codex"));
     assert!(held("resume").contains(&format!("approving review {same} came from codex")));
-
-    let mut panes: Vec<Value> = serde_json::from_str::<Value>(
-        &std::fs::read_to_string(bridge.root.path().join("panes.json")).unwrap(),
-    )
-    .unwrap()["result"]["panes"]
-        .as_array()
-        .unwrap()
-        .clone();
-    panes.push(json!({"pane_id":"w1:p7","tab_id":"w1:t7","terminal_id":"second-term","agent":"claude","agent_status":"idle","agent_session":{"value":"second"}}));
-    bridge.write(
-        "role-panes.json",
-        &json!({"result":{"panes":panes,"agents":panes}}).to_string(),
-    );
-    bridge.write(
-        "tab-create.json",
-        &json!({"result":{"root_pane":{"pane_id":"w1:p7","tab_id":"w1:t7"},"tab":{"tab_id":"w1:t7"}}})
-            .to_string(),
-    );
-    bridge.write("manager.screen", "Ready\n❯ ");
-    bridge.ok(&[
-        "role", "start", "reviewer", "--name", "second", "--agent", "claude",
-    ]);
-    let other = review_by("second", "approve");
+    let other = review_by(None);
 
     std::fs::write(bridge.workspace.join("lib.rs"), "fn one() { two() }").unwrap();
     let packet = bridge.ok(&["packet", &goal]);
@@ -2493,8 +2389,8 @@ fn require_review_holds_run_until_another_provider_approves_the_current_state() 
     assert_eq!(row["review"]["fresh"], "stale");
     assert!(held("resume").contains(&format!("approving review {other} is stale")));
 
-    let fresh_review = review_by("second", "approve");
-    let ready = bridge.ok(&["resume", &goal]);
+    let fresh_review = review_by(None);
+    let ready = bridge.ok(&["core-run-worker", "resume", &goal]);
     assert_eq!(ready["status"], "ready_for_review", "{ready}");
     let shown = bridge.ok(&["show", &goal]);
     assert_eq!(shown["reviews"][2]["review"], fresh_review.as_str());
@@ -2713,24 +2609,6 @@ fn queue_next_gives_each_goal_its_own_checkout_in_a_git_repository() {
     assert!(plain["item"].get("checkout").is_none());
 }
 
-fn as_role_with_input(bridge: &Bridge, role: &str, args: &[&str], stdin: &str) -> Output {
-    let mut child = bridge
-        .command(args)
-        .env("HGM_ROLE", role)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
-}
-
 #[test]
 fn every_refusal_names_its_next_step() {
     let bridge = Bridge::new();
@@ -2842,7 +2720,6 @@ fn a_refused_send_is_recorded_and_attention_accounting_reaches_packet_status_and
 fn main_files_its_full_report_and_the_manager_reads_it_in_log_and_the_packet() {
     let bridge = Bridge::new();
     let goal = two_task_goal(&bridge);
-    start_role(&bridge, "reviewer", "w1:p6", "claude");
     bridge.ok(&["send", "--goal", &goal, "--task", "work", "Build it"]);
     let sent = sent_text(&bridge);
     assert!(
@@ -2898,12 +2775,6 @@ fn main_files_its_full_report_and_the_manager_reads_it_in_log_and_the_packet() {
     assert_eq!(packet["reports"][1]["task"], Value::Null);
     assert_eq!(packet["tasks"][0]["done"], false);
 
-    let reviewer = bridge
-        .command(&["report", &goal, "Looks fine"])
-        .env("HGM_ROLE", "reviewer")
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&reviewer.stderr).contains("may not run hgm report"));
     refused_with(&bridge, &["report", &goal, "--task", "nope", "x"], "nope");
     refused_with(
         &bridge,
@@ -2951,7 +2822,6 @@ fn workers_record_decisions_and_follow_ups_and_the_packet_gathers_them_apart_fro
     let bridge = Bridge::new();
     let goal = two_task_goal(&bridge);
     start_role(&bridge, "impl", "w1:p5", "claude");
-    start_role(&bridge, "reviewer", "w1:p6", "claude");
     let launched = std::fs::read_to_string(bridge.root.path().join("started.txt")).unwrap();
     assert!(
         launched.contains("Bash(hgm decision:*)") && launched.contains("Bash(hgm follow-up:*)"),
@@ -3009,17 +2879,6 @@ fn workers_record_decisions_and_follow_ups_and_the_packet_gathers_them_apart_fro
         .output()
         .unwrap();
     assert!(impl_follow_up.status.success());
-    let refused = bridge
-        .command(&["decision", &goal, "x", "--why", "y"])
-        .env("HGM_ROLE", "reviewer")
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("may not run hgm decision"),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
-    );
     for (args, message) in [
         (
             vec!["decision", &goal, "--task", "nope", "x", "--why", "y"],
@@ -3039,33 +2898,11 @@ fn workers_record_decisions_and_follow_ups_and_the_packet_gathers_them_apart_fro
         );
     }
 
-    let mut reviews = vec![];
-    for (verdict, findings) in [
-        (
-            "revise",
-            r#"[{"severity":"blocking","where":"src/a.rs:3","issue":"panics on empty input","evidence":"cargo test empty fails"},{"severity":"advisory","where":"README.md","issue":"example is dated","evidence":""}]"#,
-        ),
-        ("approve", "[]"),
+    for (verdict, request) in [
+        ("revise", "Check blocking"),
+        ("approve", "Check readability"),
     ] {
-        let review = bridge.ok(&["review", &goal, "Check the parser"])["review"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let args = [
-            "review-submit",
-            &goal,
-            "--review",
-            &review,
-            "--verdict",
-            verdict,
-        ];
-        let output = as_role_with_input(&bridge, "reviewer", &args, findings);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        reviews.push(review);
+        bridge.ok(&["review", &goal, request, "--agent", "claude"]);
         let packet = bridge.ok(&["packet", &goal]);
         let blockers = packet["blocking_findings"].as_array().unwrap().len();
         assert_eq!(blockers, usize::from(verdict == "revise"), "{packet}");
@@ -3096,7 +2933,7 @@ fn workers_record_decisions_and_follow_ups_and_the_packet_gathers_them_apart_fro
         [
             ("manager".to_string(), "worker".to_string()),
             ("impl".into(), "worker".into()),
-            ("reviewer".into(), "review".into())
+            ("core/claude".into(), "review".into())
         ]
     );
     let verdicts: Vec<&str> = packet["reviews"]
@@ -6255,10 +6092,10 @@ fn assignments_require_an_open_goal_and_dependency_ready_task() {
 fn concurrent_role_changes_preserve_both_results() {
     let bridge = Bridge::new();
     start_role(&bridge, "impl", "w1:p5", "claude");
-    start_role(&bridge, "reviewer", "w1:p6", "claude");
+    start_role(&bridge, "docs", "w1:p6", "claude");
     std::thread::scope(|scope| {
         let first = scope.spawn(|| bridge.ok(&["role", "stop", "impl"]));
-        bridge.ok(&["role", "stop", "reviewer"]);
+        bridge.ok(&["role", "stop", "docs"]);
         first.join().unwrap();
     });
     let roles = bridge.ok(&["role", "list"]);

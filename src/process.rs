@@ -100,7 +100,7 @@ async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("start configured runner {}", spec.program))?;
-    let group = ProcessGroup(child.id());
+    let group = ProcessGroup::for_child(&child);
     let outcome = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -139,7 +139,13 @@ fn tail(file: &mut std::fs::File, limit: u64) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-struct ProcessGroup(Option<u32>);
+pub(crate) struct ProcessGroup(Option<u32>);
+
+impl ProcessGroup {
+    pub(crate) fn for_child(child: &tokio::process::Child) -> Self {
+        Self(child.id())
+    }
+}
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         #[cfg(unix)]

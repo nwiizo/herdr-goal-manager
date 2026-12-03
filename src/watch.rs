@@ -2079,48 +2079,6 @@ fn record_wake(store: &Store, watch: &Watch, reason: &str, via: &str) -> Result<
         json!({"reason": reason, "role": watch.role, "mode": watch.mode, "observed_at": watch.last_change, "via": via}),
     )
 }
-pub(crate) async fn wake_manager_now(store: &Store, goal: &str, note: &str) -> Result<bool> {
-    let context = session(store)?;
-    let notice = format!(
-        "Goal Manager observation for {goal}: {note}. Read it with hgm log {goal}, tell the person what it says, and continue: a review is input to their decision, not acceptance."
-    );
-    if crate::wake_await::hand_over(store, &context.key(), goal, &notice)?
-        == crate::wake_await::Offer::Taken
-    {
-        store.record(goal, "wake", json!({"reason": note, "via": "await"}))?;
-        return Ok(true);
-    }
-    let Ok(bytes) = std::fs::read(path(store, &context.key(), "-manager.json")?) else {
-        return Ok(false);
-    };
-    let record: crate::binding::ManagerRecord = serde_json::from_slice(&bytes)?;
-    let manager = record.manager;
-    let Ok(live) = live_pane(&manager.pane).await else {
-        return Ok(false);
-    };
-    if manager.check(&live).is_err() {
-        return Ok(false);
-    }
-    let _operation = operation_lease(store, &context.key())?;
-    let screen = crate::binding::screen_lines(&manager.pane, 30).await?;
-    if !can_prompt(&live, &screen) {
-        return Ok(false);
-    }
-    herdr::query(&args(&["agent", "prompt", &manager.pane, &notice]))
-        .await
-        .context("manager notice admission uncertain; no automatic resend")?;
-    let agent = live["agent"].as_str().unwrap_or("");
-    let consumed = crate::supervision::input_consumed(&manager.pane, agent)
-        .await
-        .unwrap_or(false);
-    let via = if consumed {
-        "direct"
-    } else {
-        "direct_unconfirmed"
-    };
-    store.record(goal, "wake", json!({"reason": note, "via": via}))?;
-    Ok(consumed)
-}
 pub(crate) fn inspect_watch(store: &Store) -> Result<Value> {
     let context = session(store)?;
     if !watch_path(store, &context.key())?.exists() {

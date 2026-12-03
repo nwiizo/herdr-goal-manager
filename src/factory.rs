@@ -468,13 +468,15 @@ mod tests {
             let id = store.add(spec, None)?.id;
             runner::confirm_goal(&store, &id, "Yes").await?;
             store.record(&id, "assigned", json!({"task": "work", "text": "Do it"}))?;
-            let options = || Options {
+            let options = |goal: Goal| Options {
                 resume: false,
+                if_updated_at: goal.updated_at,
                 timeout_secs: 30,
                 max_attempts: 1,
                 max_repairs: 0,
             };
-            let goal = runner::run(&store, &id, &CommandExecutor, options()).await?;
+            let goal =
+                runner::run(&store, &id, &CommandExecutor, options(store.load(&id)?)).await?;
             assert_eq!(goal.status, GoalStatus::NeedsInput);
             assert_eq!(
                 run_class(&store.events(&id)?).class,
@@ -482,11 +484,11 @@ mod tests {
                 "needs_input is not blocked"
             );
             store.update(&id, |g| g.complete_manual("work", "Written".into()))?;
-            runner::run(&store, &id, &CommandExecutor, options()).await?;
+            runner::run(&store, &id, &CommandExecutor, options(store.load(&id)?)).await?;
             if revise {
                 store.update(&id, |g| g.revise("Add the tax".into(), &[]).map(|_| ()))?;
                 store.update(&id, |g| g.complete_manual("work", "Fixed".into()))?;
-                runner::run(&store, &id, &CommandExecutor, options()).await?;
+                runner::run(&store, &id, &CommandExecutor, options(store.load(&id)?)).await?;
             }
             runner::accept(&store, &id, "Reviewed", &CommandExecutor).await?;
             Ok(run_class(&store.events(&id)?))

@@ -273,6 +273,17 @@ pub(crate) fn summary(event: &Event) -> String {
                 .map(|e| format!(": {e}"))
                 .unwrap_or_default()
         ),
+        "review_requested" if d["backend"] == "core" => format!(
+            "{} reviewing {}: {}",
+            text("reviewer"),
+            text("review"),
+            text("text")
+        ),
+        "review_failed" => format!("{}: {}", text("review"), text("reason")),
+        "core_execution_requested" => format!("{} in {}", text("operation"), text("name")),
+        "core_execution_dispatched" => {
+            format!("{} in terminal {}", text("operation"), text("terminal"))
+        }
         "assigned" => format!("{}: {}", text("task"), text("text")),
         "checks" => format!("{} checks, passed={}", d["count"], d["passed"]),
         "guidance" => text("note"),

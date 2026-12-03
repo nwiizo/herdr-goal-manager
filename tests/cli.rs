@@ -7,6 +7,460 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(30);
 
+#[test]
+fn manager_selects_the_invoking_agent_before_the_configured_default() {
+    let sandbox = Sandbox::with_core();
+    let bin = sandbox.root.path().join("bin");
+    for name in ["claude", "codex"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\nprintf '%s' \"${0##*/}\"\n").unwrap();
+    }
+    std::fs::copy(bin.join("codex"), bin.join("copilot")).unwrap();
+    std::fs::write(
+        bin.join("hc"),
+        r#"#!/bin/sh
+case "$*" in
+  "get --json -- t21") echo '{"address":"t21","state":"live","argv":["fish"],"status":{"app":"claude-code"}}' ;;
+  "get --json -- t23") echo '{"address":"t23","state":"live","argv":["/usr/bin/copilot"]}' ;;
+  "get --json -- t24") echo '{"address":"t24","state":"finished","argv":["claude"]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    let launch = |args: &[&str], env: &[(&str, &str)]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_hgm"))
+            .env_clear()
+            .env("HOME", sandbox.root.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HGM_AGENT", "codex")
+            .envs(env.iter().copied())
+            .current_dir(&sandbox.workspace)
+            .arg("--state-dir")
+            .arg(&sandbox.state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(launch(&[], &[("HC_TERMINAL_ID", "t21")]), "claude");
+    assert_eq!(
+        launch(
+            &["manager", "--agent", "codex"],
+            &[("HC_TERMINAL_ID", "t21")]
+        ),
+        "codex"
+    );
+    assert_eq!(launch(&[], &[("HC_TERMINAL_ID", "t22")]), "codex");
+    assert_eq!(launch(&[], &[("HC_TERMINAL_ID", "t23")]), "copilot");
+    assert_eq!(launch(&[], &[("HC_TERMINAL_ID", "t24")]), "codex");
+    assert_eq!(launch(&[], &[("CLAUDECODE", "1")]), "claude");
+}
+
+#[test]
+fn default_manager_starts_the_coding_agent_in_the_project() {
+    let sandbox = Sandbox::with_core();
+    let bin = sandbox.root.path().join("bin");
+    let codex = bin.join("codex");
+    std::fs::write(
+        &codex,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$HOME/launch-args"
+printf 'implemented\n' > result.txt
+hgm complete "$FIXTURE_GOAL" implement --evidence 'Wrote result.txt'
+hgm run "$FIXTURE_GOAL"
+"#,
+    )
+    .unwrap();
+    let id = sandbox.add(json!({
+        "objective": "Create result.txt", "acceptance": ["Contains implemented"],
+        "tasks": [{"id": "implement", "instruction":"Write result.txt"}],
+        "checks": [{"name":"content", "command":"grep -qx implemented result.txt"}]
+    }));
+    let out = Command::new(env!("CARGO_BIN_EXE_hgm"))
+        .env_clear()
+        .env("HOME", sandbox.root.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HC_SESSION", "shared-test")
+        .env("HC_TERMINAL_ID", "t1")
+        .env("FIXTURE_GOAL", &id)
+        .arg("--state-dir")
+        .arg(&sandbox.state)
+        .current_dir(&sandbox.workspace)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = std::fs::read_to_string(sandbox.root.path().join("launch-args"))
+        .expect("hgm should launch the configured coding agent");
+    assert!(args.contains("hgm complete") && args.contains("hgm accept"));
+    assert!(args.contains("HC_SESSION") && args.contains("shared-test"));
+    assert!(!args.contains("--dangerously-bypass-approvals-and-sandbox"));
+    assert!(!args.lines().any(|arg| arg == "--add-dir"));
+    assert_eq!(sandbox.show(&id)["status"], "ready_for_review");
+}
+
+#[test]
+fn explicit_board_runs_reviews_and_shows_the_packet_outside_the_tui() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let sandbox = Sandbox::with_core();
+    let goal = sandbox.add(json!({"objective":"Review a report","acceptance":["Readable"]}));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hgm"))
+        .env_clear()
+        .env("HOME", sandbox.root.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                sandbox.root.path().join("bin").display()
+            ),
+        )
+        .current_dir(&sandbox.workspace)
+        .arg("--state-dir")
+        .arg(&sandbox.state)
+        .arg("panel")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"run 1\nreview 1 Check readability\npacket 1\nquit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let board = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        board.contains("Requested run")
+            && board.contains("Core terminal t7")
+            && board.contains("core/claude"),
+        "{board}"
+    );
+    assert_eq!(sandbox.success(&[])[0]["id"], goal);
+}
+
+#[test]
+fn a_missing_core_executable_does_not_start_local_work() {
+    let sandbox = Sandbox::new();
+    let id = sandbox.add(json!({"objective":"Review a report","acceptance":["Readable"]}));
+    let out = sandbox
+        .command(&["run", &id])
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("start hc from herdr-core on PATH"));
+    assert_eq!(sandbox.show(&id)["status"], "ready");
+}
+
+#[test]
+fn core_review_returns_evidence_to_the_goal_without_a_tui_session() {
+    let sandbox = Sandbox::with_core();
+    let id = sandbox.add(json!({"objective":"Review a report","acceptance":["It is legible"]}));
+    let output = sandbox.core_call(&["review", &id, "Check readability"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["terminal"], "t7");
+    let packet = sandbox.success(&["packet", &id]);
+    assert_eq!(packet["reviews"][0]["review"], response["review"]);
+    assert_eq!(packet["reviews"][0]["fresh"], "current");
+    assert_eq!(packet["reviews"][0]["agent"], "claude");
+    let review = response["review"].as_str().unwrap();
+    let replay = sandbox
+        .command(&["core-review-worker", &id, review])
+        .env("HC_TERMINAL_ID", "t7")
+        .output()
+        .unwrap();
+    assert!(!replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("already started"));
+    assert!(
+        sandbox
+            .core_call(&["review", &id, "Check invalid output", "--agent", "codex"])
+            .status
+            .success()
+    );
+    let events = sandbox.success(&["log", &id]);
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "review_failed")
+    );
+    assert_eq!(
+        sandbox.success(&["packet", &id])["reviews"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    sandbox.success(&[
+        "add",
+        "--replace",
+        &id,
+        "Review revised totals",
+        "--criterion",
+        "Totals include tax",
+    ]);
+    assert_eq!(
+        sandbox.success(&["packet", &id])["reviews"][0]["fresh"],
+        "stale"
+    );
+    assert!(
+        sandbox
+            .core_call(&["review", &id, "Check readability", "--agent", "codex"])
+            .status
+            .success()
+    );
+    std::fs::write(sandbox.workspace.join("report.txt"), "changed").unwrap();
+    assert_eq!(
+        sandbox.success(&["packet", &id])["reviews"][1]["fresh"],
+        "stale"
+    );
+}
+
+#[test]
+fn core_runs_resume_the_same_goal_and_preserve_completed_attempts() {
+    let sandbox = Sandbox::with_core();
+    let job = sandbox.add(json!({"objective":"Write a report","acceptance":["Report exists"],
+        "runners":{"write":{"program":"sh","args":["-c","echo written >> count"]}},
+        "tasks":[{"id":"write","instruction":"Write","runner":"write"},{"id":"inspect","instruction":"Inspect","depends_on":["write"]}]}));
+    let launch = sandbox.core_call(&["run", &job, "--timeout", "30"]);
+    assert!(
+        launch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launch.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&launch.stdout).unwrap()["terminal"],
+        "t7"
+    );
+    assert_eq!(sandbox.show(&job)["status"], "needs_input");
+    sandbox.success(&[
+        "complete",
+        &job,
+        "inspect",
+        "--evidence",
+        "Reviewed the report",
+    ]);
+    assert!(sandbox.core_call(&["resume", &job]).status.success());
+    assert_eq!(sandbox.show(&job)["status"], "ready_for_review");
+    assert_eq!(
+        std::fs::read_to_string(sandbox.workspace.join("count")).unwrap(),
+        "written\n"
+    );
+    let before = sandbox.show(&job)["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sandbox.success(&["note", &job, "Check again before starting"]);
+    let stale = sandbox.call(&[
+        "core-run-worker",
+        "resume",
+        &job,
+        "--if-updated-at",
+        &before,
+    ]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("changed after Core dispatch"));
+}
+
+#[test]
+fn follow_uses_the_dispatch_session_and_a_finished_manual_hold_keeps_its_evidence() {
+    let sandbox = Sandbox::with_core();
+    let id = sandbox.add(json!({"objective":"Inspect the report","acceptance":["Reviewed"]}));
+    let call = |session: &str, args: &[&str]| {
+        let out = sandbox
+            .command(args)
+            .env("HC_SESSION", session)
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    sandbox.root.path().join("bin").display()
+                ),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let receipt = call("original", &["run", &id]);
+    let follow = call("unrelated", &["follow", &id]);
+    assert_eq!(follow["job"]["name"], receipt["name"]);
+    assert_eq!(follow["job"]["session"], "original");
+    assert_eq!(follow["job"]["state"], "finished");
+    assert_eq!(follow["packet"]["goal"], id);
+    let rows = call("unrelated", &["status", "--needs-me"]);
+    assert_eq!(rows[0]["decision"], "input_needed");
+    assert_eq!(rows[0]["core_jobs"][0]["exit_code"], 1);
+    let name = receipt["name"].as_str().unwrap();
+    let inventory = sandbox.root.path().join(format!("hc-original-{name}.json"));
+    let terminal =
+        |address: &str| json!({"name":name,"state":"live","status":"blocked","address":address});
+    std::fs::write(&inventory, terminal("t7").to_string()).unwrap();
+    assert_eq!(
+        call("unrelated", &["follow", &id])["job"]["status"],
+        "blocked"
+    );
+    let attach = sandbox.plain(&["follow", &id, "--job", name]);
+    assert!(
+        attach.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.root.path().join("attached")).unwrap(),
+        format!("original {name}\n")
+    );
+    std::fs::write(&inventory, terminal("t8").to_string()).unwrap();
+    let missing = call("unrelated", &["follow", &id]);
+    assert_eq!(missing["job"]["state"], "missing");
+    assert_eq!(missing["packet"]["goal"], id);
+}
+
+#[test]
+fn attention_distinguishes_execution_failure_review_failure_and_acceptance() {
+    let sandbox = Sandbox::with_core();
+    let id = sandbox.add(
+        json!({"objective":"Generate report","acceptance":["Report exists"],
+        "runners":{"generate":{"program":"sh","args":["-c","test -f allow"]}},
+        "tasks":[{"id":"generate","instruction":"Generate","runner":"generate"}]}),
+    );
+    let decision = || {
+        let rows: Value =
+            serde_json::from_slice(&sandbox.core_call(&["status", "--needs-me"]).stdout).unwrap();
+        rows[0]["decision"].clone()
+    };
+    assert!(sandbox.core_call(&["run", &id]).status.success());
+    assert_eq!(decision(), "execution_failed");
+    std::fs::write(sandbox.workspace.join("allow"), "").unwrap();
+    assert!(sandbox.core_call(&["resume", &id]).status.success());
+    assert_eq!(decision(), "acceptance_needed");
+    assert!(
+        sandbox
+            .core_call(&["review", &id, "Check invalid output"])
+            .status
+            .success()
+    );
+    assert_eq!(decision(), "review_failed");
+    assert!(
+        sandbox
+            .core_call(&["review", &id, "Check readability"])
+            .status
+            .success()
+    );
+    assert_eq!(decision(), "acceptance_needed");
+    sandbox.success(&["accept", &id, "--evidence", "Read report"]);
+    assert_eq!(decision(), Value::Null);
+}
+
+#[test]
+fn the_board_refreshes_reported_status_and_reconnects_when_the_event_stream_closes() {
+    use std::{fs::OpenOptions, io::Write, process::Stdio};
+    let sandbox = Sandbox::with_core();
+    let root = sandbox.root.path();
+    let id = sandbox.add(json!({"objective":"Run the check","acceptance":["Checked"]}));
+    let receipt: Value = serde_json::from_slice(&sandbox.core_call(&["run", &id]).stdout).unwrap();
+    let name = receipt["name"].as_str().unwrap();
+    let inventory = root.join(format!("hc-default-{name}.json"));
+    let set_status = |state: &str| {
+        let data = json!({"name":name,"address":"t7","state":"live","status":state});
+        let next = root.join("snapshot.tmp");
+        std::fs::write(&next, data.to_string()).unwrap();
+        std::fs::rename(next, &inventory).unwrap();
+    };
+    set_status("working");
+    let fifo = root.join("core-events");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut events = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let output = root.join("board.txt");
+    let mut board = Command::new(env!("CARGO_BIN_EXE_hgm"))
+        .env_clear()
+        .env("HOME", root)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .current_dir(&sandbox.workspace)
+        .arg("--state-dir")
+        .arg(&sandbox.state)
+        .arg("panel")
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(&output).unwrap())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = board.stdin.take().unwrap();
+    writeln!(input, "watch").unwrap();
+    let wait = |file: &std::path::Path, needle: &str| {
+        let start = Instant::now();
+        while start.elapsed() < WAIT {
+            if std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .contains(needle)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        false
+    };
+    let subscriptions = root.join("subscriptions");
+    let connected = wait(&subscriptions, "connected");
+    set_status("blocked");
+    writeln!(events, "{{}}").unwrap();
+    let blocked = wait(&output, "live (blocked)");
+    drop(events);
+    let reconnected = wait(&subscriptions, "connected\nconnected");
+    set_status("idle");
+    let mut events = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    writeln!(events, "{{}}").unwrap();
+    let idle = wait(&output, "live (idle)");
+    writeln!(input, "\nquit").unwrap();
+    let result = board.wait_with_output().unwrap();
+    assert!(
+        result.status.success() && connected && blocked && reconnected && idle,
+        "stdout: {}\nstderr: {}",
+        std::fs::read_to_string(&output).unwrap(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 struct Sandbox {
     root: tempfile::TempDir,
     workspace: PathBuf,
@@ -24,6 +478,29 @@ impl Sandbox {
             state,
         }
     }
+    fn with_core() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = Self::new();
+        let bin = sandbox.root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, script) in [
+            ("hc", include_str!("fixtures/hc")),
+            ("claude", include_str!("fixtures/core-reviewer")),
+            ("codex", include_str!("fixtures/core-reviewer")),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        sandbox
+    }
+    fn core_call(&self, args: &[&str]) -> Output {
+        let bin = self.root.path().join("bin");
+        self.command(args)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hgm"));
         command
@@ -38,6 +515,14 @@ impl Sandbox {
             .arg(&self.state)
             .arg("--json")
             .args(args);
+        if let ["core-run-worker", _, id, ..] = args {
+            command.env("HC_TERMINAL_ID", "t7");
+            if !args.contains(&"--if-updated-at") {
+                command
+                    .arg("--if-updated-at")
+                    .arg(self.show(id)["updated_at"].as_str().unwrap());
+            }
+        }
         command
     }
     fn call(&self, args: &[&str]) -> Output {
@@ -88,7 +573,7 @@ fn manual_and_command_work_share_evidence_without_replaying_success() {
             .status
             .success()
     );
-    let pending = sandbox.call(&["run", &id]);
+    let pending = sandbox.call(&["core-run-worker", "run", &id]);
     assert!(!pending.status.success());
     assert_eq!(sandbox.show(&id)["status"], "needs_input");
     sandbox.success(&[
@@ -98,7 +583,7 @@ fn manual_and_command_work_share_evidence_without_replaying_success() {
         "--evidence",
         "Read report.txt and confirmed content",
     ]);
-    let result = sandbox.success(&["run", &id]);
+    let result = sandbox.success(&["core-run-worker", "run", &id]);
     assert_eq!(result["status"], "ready_for_review");
     assert_eq!(result["tasks"][1]["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -115,7 +600,12 @@ fn manual_and_command_work_share_evidence_without_replaying_success() {
     );
     assert!(!sandbox.workspace.join(".git").exists());
     assert!(!sandbox.workspace.join(".ccswarm").exists());
-    assert!(!sandbox.call(&["resume", &id]).status.success());
+    assert!(
+        !sandbox
+            .call(&["core-run-worker", "resume", &id])
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -137,7 +627,7 @@ fn failed_dependency_does_not_block_independent_work_and_resume_is_bounded() {
     }));
     assert!(
         !sandbox
-            .call(&["run", &id, "--max-attempts", "1"])
+            .call(&["core-run-worker", "run", &id, "--max-attempts", "1"])
             .status
             .success()
     );
@@ -146,11 +636,11 @@ fn failed_dependency_does_not_block_independent_work_and_resume_is_bounded() {
     std::fs::write(sandbox.workspace.join("allow"), "").unwrap();
     assert!(
         !sandbox
-            .call(&["resume", &id, "--max-attempts", "1"])
+            .call(&["core-run-worker", "resume", &id, "--max-attempts", "1"])
             .status
             .success()
     );
-    let result = sandbox.success(&["resume", &id, "--max-attempts", "2"]);
+    let result = sandbox.success(&["core-run-worker", "resume", &id, "--max-attempts", "2"]);
     assert_eq!(result["status"], "ready_for_review");
     assert_eq!(result["tasks"][1]["attempts"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -172,7 +662,7 @@ fn repair_history_is_retained_and_acceptance_rechecks_current_state() {
         "tasks":[{"id":"work","instruction":"Do work","runner":"work"}],
         "checks":[{"name":"exists","command":"test -f artifact"}]
     }));
-    let goal = sandbox.success(&["run", &id]);
+    let goal = sandbox.success(&["core-run-worker", "run", &id]);
     assert_eq!(goal["repairs"].as_array().unwrap().len(), 1);
     assert_eq!(goal["verifications"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -203,7 +693,12 @@ fn planner_cannot_inject_a_command_or_unknown_runner() {
         "runners":{"planner":{"program":"printf","args":["%s",plan.to_string()]},
                    "configured":{"program":"true"}}
     }));
-        assert!(!sandbox.call(&["run", &id]).status.success());
+        assert!(
+            !sandbox
+                .call(&["core-run-worker", "run", &id])
+                .status
+                .success()
+        );
         let goal = sandbox.show(&id);
         assert_eq!(goal["status"], "needs_input");
         assert_eq!(goal["plans"][0]["status"], "failed");
@@ -219,7 +714,7 @@ fn acceptance_after_wait_rechecks_the_result() {
     let id = sandbox.add(json!({"objective":"Review","acceptance":["Reviewed"],
         "checks":[{"name":"ready","command":"true"}]}));
     sandbox.success(&["complete", &id, "work", "--evidence", "Done"]);
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     sandbox.success(&["wait", &id, "--reason", "Review"]);
     let accepted = sandbox.success(&["accept", &id, "--evidence", "Reviewed"]);
     assert_eq!(accepted["status"], "completed");
@@ -296,7 +791,7 @@ fn configured_planner_drives_real_command_execution() {
         },
         "checks":[{"name":"exists","command":"test -f artifact"}]
     }));
-    let goal = sandbox.success(&["run", &id]);
+    let goal = sandbox.success(&["core-run-worker", "run", &id]);
     assert_eq!(goal["status"], "ready_for_review");
     assert_eq!(goal["plans"][0]["status"], "succeeded");
     assert!(sandbox.workspace.join("artifact").exists());
@@ -330,7 +825,7 @@ fn shell_metacharacters_in_prompt_remain_data() {
         "runners":{"copy":{"program":"sh","args":["-c","printf '%s' \"$HGM_PROMPT\" > received.txt"]}},
         "tasks":[{"id":"copy","instruction":"Copy input","runner":"copy"}]
     }));
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     assert!(!sandbox.workspace.join("INJECTED").exists());
     assert!(!sandbox.workspace.join("ALSO_INJECTED").exists());
     assert!(
@@ -349,7 +844,7 @@ fn pause_stops_owned_processes_and_preserves_interrupted_attempt() {
         "runners":{"slow":{"program":"sh","args":["-c","echo $$ > runner.pid; sleep 60"]}},
         "tasks":[{"id":"slow","instruction":"Wait","runner":"slow"}]
     }));
-    let mut command = sandbox.command(&["run", &id]);
+    let mut command = sandbox.command(&["core-run-worker", "run", &id]);
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -389,7 +884,12 @@ fn pause_stops_owned_processes_and_preserves_interrupted_attempt() {
     };
     assert_eq!(goal["tasks"][0]["attempts"][0]["status"], "interrupted");
     sandbox.success(&["cancel", &id]);
-    assert!(!sandbox.call(&["resume", &id]).status.success());
+    assert!(
+        !sandbox
+            .call(&["core-run-worker", "resume", &id])
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -402,7 +902,7 @@ fn checks_timeout_and_record_the_failure() {
         "checks":[{"name":"slow","command":"sleep 30","timeout_secs":1}]
     }));
     let start = Instant::now();
-    let result = sandbox.call(&["run", &id]);
+    let result = sandbox.call(&["core-run-worker", "run", &id]);
     assert!(!result.status.success());
     assert!(start.elapsed() < Duration::from_secs(10));
     let goal = sandbox.show(&id);
@@ -429,7 +929,12 @@ fn a_check_the_environment_denied_is_not_reported_as_a_check_result() {
             "tasks":[{"id":"work","instruction":"Finish","runner":"work"}],
             "checks":checks
         }));
-        assert!(!sandbox.call(&["run", &id]).status.success());
+        assert!(
+            !sandbox
+                .call(&["core-run-worker", "run", &id])
+                .status
+                .success()
+        );
         let goal = sandbox.show(&id);
         assert_eq!(goal["status"], "needs_input");
         goal["message"].as_str().unwrap().to_string()
@@ -495,7 +1000,7 @@ fn status_explains_human_action_and_does_not_claim_acceptance() {
         "--evidence",
         "Recipient reviewed the draft",
     ]);
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     let state = sandbox.success(&["status"]);
     assert_eq!(state[0]["next_action"], "review_and_accept");
     assert_ne!(state[0]["status"], "completed");
@@ -503,7 +1008,7 @@ fn status_explains_human_action_and_does_not_claim_acceptance() {
 
 #[cfg(unix)]
 #[test]
-fn manager_launches_native_agent_in_workspace_with_context_and_literal_arguments() {
+fn pinned_manager_launches_native_agent_in_workspace_with_context_and_literal_arguments() {
     use std::os::unix::fs::PermissionsExt;
     let sandbox = Sandbox::new();
     let bin = sandbox.root.path().join("bin");
@@ -513,6 +1018,11 @@ fn manager_launches_native_agent_in_workspace_with_context_and_literal_arguments
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = sandbox
         .command(&["manager", "--agent", "codex"])
+        .env(
+            "HGM_ORIGIN_JSON",
+            json!({"pane":"p1","tab":"tab1","terminal":"original","agent":"codex","session":null})
+                .to_string(),
+        )
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .output()
         .unwrap();
@@ -549,7 +1059,7 @@ fn review_survives_wait_and_revision_reopens_work_with_a_readable_timeline() {
         "--evidence",
         "Agent wrote summary.json",
     ]);
-    let goal = sandbox.success(&["run", &id]);
+    let goal = sandbox.success(&["core-run-worker", "run", &id]);
     assert_eq!(goal["status"], "ready_for_review");
     assert!(
         goal["message"]
@@ -590,7 +1100,7 @@ fn review_survives_wait_and_revision_reopens_work_with_a_readable_timeline() {
         "Agent wrote summary.json"
     );
     sandbox.success(&["complete", &id, "work", "--evidence", "Agent added tax"]);
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     sandbox.success(&[
         "accept",
         &id,
@@ -628,7 +1138,7 @@ fn revision_refuses_command_tasks_and_finished_goals() {
         "runners":{"build":{"program":"sh","args":["-c","true"]}},
         "tasks":[{"id":"build","instruction":"Build it","runner":"build"}]
     }));
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     let refused = sandbox.call(&["revise", &id, "--feedback", "redo", "--task", "build"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("configured command"));
@@ -698,7 +1208,7 @@ fn overview_answers_startup_in_one_call() {
     assert_eq!(overview["goals"][0]["id"], id);
     assert_eq!(overview["needs_you"], json!([]));
     sandbox.success(&["complete", &id, "work", "--evidence", "Memo drafted"]);
-    sandbox.success(&["run", &id]);
+    sandbox.success(&["core-run-worker", "run", &id]);
     let overview = sandbox.success(&["overview"]);
     assert_eq!(overview["needs_you"][0]["kind"], "review_result");
 }
@@ -810,7 +1320,10 @@ impl Sandbox {
     fn plain(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_hgm"))
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.root.path().join("bin").display()),
+            )
             .env("HOME", self.root.path())
             .env("LANG", "C.UTF-8")
             .current_dir(&self.workspace)
@@ -1127,7 +1640,7 @@ fn queue_next_stops_while_review_or_work_is_behind_and_says_why() {
     );
 
     sandbox.success(&["complete", &goal, "work", "--evidence", "Written"]);
-    sandbox.success(&["run", &goal]);
+    sandbox.success(&["core-run-worker", "run", &goal]);
     refused(
         &sandbox.call(&["queue", "next"]),
         "factory.max_awaiting_review (1)",
@@ -1180,7 +1693,10 @@ fn a_check_that_passed_on_an_earlier_state_is_not_verified_in_show_and_the_packe
         "checks":[{"name":"content","command":"test -s report.txt"}]
     }));
     sandbox.success(&["complete", &id, "write", "--evidence", "Read report.txt"]);
-    assert_eq!(sandbox.success(&["run", &id])["status"], "ready_for_review");
+    assert_eq!(
+        sandbox.success(&["core-run-worker", "run", &id])["status"],
+        "ready_for_review"
+    );
     let shown = sandbox.show(&id);
     assert!(shown.get("not_verified").is_none(), "{shown}");
     assert!(shown["verifications"][0]["fingerprint"].is_string());
@@ -1403,7 +1919,7 @@ fn status_and_list_hide_finished_goals_and_say_how_many() {
 
 #[test]
 fn add_confirm_complete_and_run_print_a_short_result_and_confirm_warns_on_a_shared_tree() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::with_core();
     std::fs::write(
         sandbox.workspace.join("goal.yaml"),
         "objective: Short output\nacceptance: [a]\nchecks: [{name: c, command: 'true'}]\n",
@@ -1427,7 +1943,7 @@ fn add_confirm_complete_and_run_print_a_short_result_and_confirm_warns_on_a_shar
     );
     let confirmed = lines(&["confirm", &id, "--evidence", "User: go"]);
     assert!(
-        confirmed.contains("hgm send --goal") && confirmed.lines().count() <= 3,
+        confirmed.contains(&format!("hgm complete {id} work")) && confirmed.lines().count() <= 3,
         "{confirmed}"
     );
     let completed = lines(&["complete", &id, "work", "--evidence", "Done by hand"]);
@@ -1437,7 +1953,7 @@ fn add_confirm_complete_and_run_print_a_short_result_and_confirm_warns_on_a_shar
     );
     let ran = lines(&["run", &id]);
     assert!(
-        ran.contains("ready_for_review") && ran.contains("hgm packet"),
+        ran.contains("Core terminal t7") && ran.contains("hgm follow"),
         "{ran}"
     );
     assert!(ran.lines().count() <= 3, "{ran}");

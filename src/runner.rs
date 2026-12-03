@@ -33,6 +33,7 @@ impl Executor for CommandExecutor {
 
 pub(crate) struct Options {
     pub resume: bool,
+    pub if_updated_at: chrono::DateTime<chrono::Utc>,
     pub timeout_secs: u64,
     pub max_attempts: usize,
     pub max_repairs: usize,
@@ -49,6 +50,10 @@ pub(crate) async fn run(
     );
     let _lease = store.execution_lease()?;
     let goal = store.update(id, |goal| {
+        ensure!(
+            options.if_updated_at == goal.updated_at,
+            "goal changed after Core dispatch; inspect it before starting another run"
+        );
         goal.work_dir()?;
         goal.recover(options.resume)
     })?;
@@ -186,7 +191,7 @@ async fn run_inner(
         );
     }
     let review_hold = |goal: &Goal| -> Result<Option<String>> {
-        Ok(crate::roles::review_hold(goal, &store.events(&goal.id)?))
+        Ok(crate::review::review_hold(goal, &store.events(&goal.id)?))
     };
     if let Some(hold) = review_hold(&goal)? {
         return finish(store, &goal.id, GoalStatus::NeedsInput, &hold);

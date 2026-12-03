@@ -22,6 +22,12 @@ pub(crate) fn is_git(dir: &Path) -> bool {
     git(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|output| output.status.success())
 }
 
+/// Identifies the acceptance contract that the reviewer was asked to evaluate.
+pub(crate) fn review_contract(goal: &crate::model::Goal) -> Result<String> {
+    let data = serde_json::to_vec(&(&goal.spec, goal.work_dir()?))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
 pub(crate) fn digest(dir: &Path) -> Result<String> {
     anyhow::ensure!(dir.is_dir(), "{} is not a directory", dir.display());
     if is_git(dir) {

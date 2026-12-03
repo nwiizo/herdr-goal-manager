@@ -10,6 +10,13 @@ pub(crate) enum Provider {
     Copilot,
 }
 impl Provider {
+    fn reported(name: &str) -> Option<Self> {
+        match name {
+            "claude-code" => Some(Self::Claude),
+            "github-copilot" => Some(Self::Copilot),
+            _ => Self::from_str(name, true).ok(),
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -17,8 +24,7 @@ impl Provider {
             Self::Copilot => "copilot",
         }
     }
-    /// The provider's allow-everything flag. Agents hgm launches (managers, impl
-    /// and reviewer) run with it by user decision so they never stall on a
+    /// The provider's allow-everything flag. Conversational managers and implementation helpers run with it by user decision so they never stall on a
     /// permission prompt; the user's own main session keeps its options.
     pub(crate) fn full_access_args(self) -> &'static [&'static str] {
         match self {
@@ -32,22 +38,15 @@ pub(crate) async fn launch(
     store: &Store,
     provider: Option<Provider>,
     model: Option<&str>,
-    reference: &str,
 ) -> Result<()> {
     let config = crate::config::load(&store.workspace)?;
     let context = crate::binding::prepare_context(store)?;
-    let provider = match provider {
-        Some(provider) => provider,
-        None => choose_provider(
-            context.origin.as_ref().and_then(|o| o.agent.as_deref()),
-            std::env::var("HGM_AGENT")
-                .ok()
-                .as_deref()
-                .or(config.agent.as_deref()),
-        )?,
-    };
+    let provider =
+        choose_provider(provider, context.origin.as_ref(), config.agent.as_deref()).await?;
     let model = model.or(config.model(provider.name()));
-    if let Ok(pane) = std::env::var("HERDR_PANE_ID")
+    let pinned = context.origin.is_some();
+    if pinned
+        && let Ok(pane) = std::env::var("HERDR_PANE_ID")
         && let Ok(live) = supervision::live_pane(&pane).await
         && let Ok(mut manager) = supervision::Target::from_value(&live)
     {
@@ -86,11 +85,17 @@ pub(crate) async fn launch(
     let directory = store.private_directory("manager")?;
     let draft_dir = directory.join("drafts");
     std::fs::create_dir_all(&draft_dir)?;
-    let guide = format!("{}\n\n{reference}\n", config.guide());
+    let mut guide = config.guide(pinned);
+    if pinned {
+        guide.push_str("\n\n");
+        guide.push_str(&crate::cli::command_reference(config.factory_enabled()));
+    }
     let executable = std::env::current_exe()?.canonicalize()?;
     let search_path = manager_path(&directory, &context.id, &executable)?;
     let mut command = Command::new(provider.name());
-    command.args(provider.full_access_args());
+    if pinned {
+        command.args(provider.full_access_args());
+    }
     if let Some(model) = model {
         command.args(["--model", model]);
     }
@@ -119,7 +124,10 @@ pub(crate) async fn launch(
                 "-c",
                 &format!("developer_instructions={}", serde_json::to_string(&guide)?),
             ]);
-            command.arg("--add-dir").arg(&store.root).arg(opener);
+            if pinned {
+                command.arg("--add-dir").arg(&store.root);
+            }
+            command.arg(opener);
         }
         Provider::Copilot => {
             let instructions = directory.join(format!("{}-copilot", context.id));
@@ -143,33 +151,34 @@ pub(crate) async fn launch(
                 .args(["--interactive", opener]);
         }
         Provider::Claude => {
-            let settings = directory.join(format!("{}-hooks.json", context.id));
-            let hook = |name: &str| {
-                format!(
-                    "{} --workspace {} --state-dir {} {name}",
-                    quote(executable.as_os_str()),
-                    quote(store.workspace.as_os_str()),
-                    quote(store.root.as_os_str())
-                )
-            };
-            let mut settings_value = serde_json::json!({
-                "idleCompaction": false,
-                "hooks": {
-                    "Stop":[{"hooks":[{"type":"command","command":hook("hook-stop"),"timeout":10}]}],
-                    "SessionStart":[{"matcher":"compact|resume|clear","hooks":[{"type":"command","command":hook("hook-session"),"timeout":10}]}],
-                },
-            });
-            if let Some(socket) = std::env::var_os("HERDR_SOCKET_PATH") {
-                settings_value["sandbox"] = serde_json::json!({
-                    "network": {"allowUnixSockets": [socket.to_string_lossy()]},
+            command.env_remove("CLAUDECODE");
+            command.arg("--add-dir").arg(&store.root);
+            if pinned {
+                let settings = directory.join(format!("{}-hooks.json", context.id));
+                let hook = |name: &str| {
+                    format!(
+                        "{} --workspace {} --state-dir {} {name}",
+                        quote(executable.as_os_str()),
+                        quote(store.workspace.as_os_str()),
+                        quote(store.root.as_os_str())
+                    )
+                };
+                let mut settings_value = serde_json::json!({
+                    "idleCompaction": false,
+                    "hooks": {
+                        "Stop":[{"hooks":[{"type":"command","command":hook("hook-stop"),"timeout":10}]}],
+                        "SessionStart":[{"matcher":"compact|resume|clear","hooks":[{"type":"command","command":hook("hook-session"),"timeout":10}]}],
+                    },
                 });
+                if let Some(socket) = std::env::var_os("HERDR_SOCKET_PATH") {
+                    settings_value["sandbox"] = serde_json::json!({
+                        "network": {"allowUnixSockets": [socket.to_string_lossy()]},
+                    });
+                }
+                store.write_private(&settings, &settings_value)?;
+                command.arg("--settings").arg(settings);
             }
-            store.write_private(&settings, &settings_value)?;
             command
-                .args(["--add-dir"])
-                .arg(&store.root)
-                .args(["--settings"])
-                .arg(settings)
                 .arg("--append-system-prompt")
                 .arg(&guide)
                 .arg(opener);
@@ -200,11 +209,49 @@ fn exec(mut command: Command) -> Result<()> {
     ensure!(command.status()?.success(), "agent exited unsuccessfully");
     Ok(())
 }
-fn choose_provider(origin: Option<&str>, configured: Option<&str>) -> Result<Provider> {
-    if let Some(provider) = origin.and_then(|agent| Provider::from_str(agent, true).ok()) {
+async fn invoking_provider() -> Option<Provider> {
+    if let Ok(address) = std::env::var("HC_TERMINAL_ID")
+        && let Some(terminal) = crate::herdr_core::live_terminal(&address).await
+    {
+        let reported = terminal.pointer("/status/app").and_then(|v| v.as_str());
+        let executable = terminal
+            .pointer("/argv/0")
+            .and_then(|v| v.as_str())
+            .and_then(|path| Path::new(path).file_name()?.to_str());
+        if let Some(provider) = reported
+            .and_then(Provider::reported)
+            .or_else(|| executable.and_then(Provider::reported))
+        {
+            return Some(provider);
+        }
+    }
+    let mut inherited = [
+        ("CLAUDECODE", Provider::Claude),
+        ("CODEX_THREAD_ID", Provider::Codex),
+        ("COPILOT_AGENT_SESSION_ID", Provider::Copilot),
+    ]
+    .into_iter()
+    .filter(|(key, _)| std::env::var_os(key).is_some_and(|v| !v.is_empty()));
+    let (_, provider) = inherited.next()?;
+    inherited.next().is_none().then_some(provider)
+}
+
+async fn choose_provider(
+    requested: Option<Provider>,
+    origin: Option<&supervision::Target>,
+    configured: Option<&str>,
+) -> Result<Provider> {
+    if let Some(provider) = requested {
         return Ok(provider);
     }
-    match configured {
+    let current = match origin {
+        Some(pane) => pane.agent.as_deref().and_then(Provider::reported),
+        None => invoking_provider().await,
+    };
+    if let Some(provider) = current {
+        return Ok(provider);
+    }
+    match std::env::var("HGM_AGENT").ok().as_deref().or(configured) {
         Some(name) => Provider::from_str(name, true).map_err(|_| {
             anyhow::anyhow!("HGM_AGENT must be claude, codex, or copilot, got {name}")
         }),
@@ -219,6 +266,9 @@ pub(crate) fn codex_environment(pairs: &[(&str, String)]) -> Result<String> {
         .map(|(key, value)| (key.to_string(), value.clone()))
         .collect();
     for name in [
+        "HC_SESSION",
+        "HC_SOCKET",
+        "HC_TERMINAL_ID",
         "HERDR_ENV",
         "HERDR_SOCKET_PATH",
         "HERDR_PANE_ID",
