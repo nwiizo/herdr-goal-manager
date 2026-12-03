@@ -1,116 +1,70 @@
 # Herdr Goal Manager
 
-Talk through a problem with Claude Code, Codex, or Copilot, ask the agent in
-your original tab to do the work, and keep evidence of the result. The manager
-opens a separate Herdr tab. Your original target stays pinned when focus changes.
-Git, a software project, and ccswarm are optional.
+Run a goal in a persistent local Herdr Core terminal, leave the shell, and return to the same goal to see what finished or needs your input. HGM stores the goal, attempts, checks and reviews. You decide when to accept the result.
 
-This is an experimental local tool. It has bounded monitoring, a durable
-handoff protocol and an optional [factory mode](#factory-mode-optional): a local
-queue of agreed contracts, taken one at a time and held while your review falls
-behind. It does not create, update or merge pull requests, take work from
-GitHub issues, Slack or other services, or start several agent loops in
-parallel. See [verification and limits](docs/verification.md) before unattended use.
-What hgm shows you, the Goal Manager and the worker, and why, is in
-[interaction design](docs/design.md); prompt changes are reviewed against the
-[prompt checklist](docs/prompt-checklist.md).
+## Start with Core
 
-## Architecture
-
-![The Goal Manager sends commands to hgm and receives watch updates. Through Herdr, hgm sends assignments to the pinned worker and observes its progress. Goal records and acceptance evidence live outside the repository.](docs/architecture.png)
-
-Herdr owns the tabs and panes. The `hgm` CLI keeps the goal contract and
-evidence across sessions. You review that evidence and decide whether to
-accept the result. [HTML diagram source](docs/architecture.html)
-
-## Install
-
-You need macOS or Linux, [Herdr](https://herdr.dev) 0.9.5 or later, and at
-least one agent CLI. hgm is one binary plus a Herdr plugin manifest.
-
-### 1. Herdr and an agent CLI
-
-- Install [Herdr](https://herdr.dev) with its installer or Homebrew, then start
-  it with `herdr` and check `herdr --version` (0.9.5 or later). Goal Manager
-  runs in Herdr tabs.
-
-  ```sh
-  curl -fsSL https://herdr.dev/install.sh | sh   # or: brew install herdr
-  ```
-- Install at least one agent CLI, sign in, and start it once in a terminal so
-  its own first-run questions (sign-in, folder trust) are answered:
-  [Claude Code](https://github.com/anthropics/claude-code) (`claude`),
-  [Codex](https://github.com/openai/codex) (`codex`) or
-  [GitHub Copilot CLI](https://github.com/github/copilot-cli) (`copilot`).
-
-### 2. The plugin
-
-Pick one of these ways.
-
-**From GitHub through Herdr.** Herdr fetches the tag and runs the plugin's build
-step, `cargo build --release --locked`, so this needs Rust 1.89 or later with
-`cargo` on `PATH` (for example from [rustup.rs](https://rustup.rs)):
+Install [Herdr Core](https://github.com/herdrdev/herdr-core) on macOS or Linux and check `hc --version` (tested with 0.1.22). Install and sign in to Codex, Claude Code or GitHub Copilot. Build HGM from this checkout with Rust 1.89 or later.
 
 ```sh
-herdr plugin install nwiizo/herdr-goal-manager --ref v0.1.3
+cargo install --path . --locked
+hgm
 ```
 
-**Prebuilt archive** (no Rust needed). Download the archive for your machine,
-check it, and extract it into a folder that stays: Herdr links to that folder.
-Run these lines in bash or zsh (from fish, start `bash` first). The Linux
-archives are built on Ubuntu 24.04; if the binary does not start on an older
-distribution (an older glibc), build from a checkout instead.
+In the project directory, `hgm` starts a new goal conversation with the coding agent you opened it from (Claude Code, Codex or GitHub Copilot). It looks at the invoking terminal or the agent environment inherited by its shell. From an ordinary shell, the fallback is `HGM_AGENT`, then the configured `agent`, then Codex. Use `hgm manager --agent claude` to override detection for one launch. Describe what you want to achieve. The agent can edit the project, record task evidence, run checks through Core, and present the result for your acceptance. The standalone manager uses the provider's normal permissions.
+
+For the goal board, run `hgm panel`. Type `file PATH` to import a goal, `run 1` to start it, or `quit` to leave its job running. Use `hgm --json` to list goals in a script. Command-line operations work from the project directory:
 
 ```sh
-case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64)  target=aarch64-apple-darwin ;;
-  Darwin-x86_64) target=x86_64-apple-darwin ;;
-  Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
-  Linux-x86_64)  target=x86_64-unknown-linux-gnu ;;
-  *) echo "no prebuilt archive for $(uname -sm); build from a checkout" ;;
-esac
-base=https://github.com/nwiizo/herdr-goal-manager/releases/download/v0.1.3
-mkdir -p ~/.local/share && cd ~/.local/share
-curl -fLO "$base/hgm-v0.1.3-$target.tar.gz"
-curl -fLO "$base/SHA256SUMS"
-shasum -a 256 -c SHA256SUMS --ignore-missing  # Linux: sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf "hgm-v0.1.3-$target.tar.gz"
-"hgm-v0.1.3-$target/target/release/hgm" --version  # hgm 0.1.3
-herdr plugin link "$PWD/hgm-v0.1.3-$target"
+hgm add --file examples/command.yaml
+hgm run GOAL_ID
+hgm show GOAL_ID
+# Once the goal needs input, inspect report.txt and record what you found.
+hgm complete GOAL_ID review --evidence "Read report.txt and checked its contents"
+hgm resume GOAL_ID
+hgm packet GOAL_ID
+hgm accept GOAL_ID --evidence "Inspected the report and the passing content check"
 ```
 
-On macOS, Gatekeeper may block an archive downloaded with a browser; download it
-with `curl` as above, or clear the attribute with
-`xattr -dr com.apple.quarantine "hgm-v0.1.3-$target"`.
+Replace `GOAL_ID` with the ID from `add`. Run `hgm follow GOAL_ID` to reattach from a new shell, or use `follow 1` on the board. When the terminal has finished, the same command opens the goal’s evidence packet. For an independent review, install and authenticate Claude Code or Codex and run `hgm review GOAL_ID "Check report.txt against the acceptance criteria"`. See [Core execution and reviews](#run-and-review-with-herdr-core) and [verification and limits](docs/verification.md).
 
-**From a checkout** (Rust 1.89 or later):
+### Open the same space in the desktop app and TUI
+
+Open a space in the Herdr desktop app, change to the project directory in one of its terminals and run `hgm`. On the same machine, start [herdr-tuios](https://github.com/MichaelCereda/herdr-tuios) in a separate terminal. Both clients must use the same Herdr Core session. With the default session, run `herdr-tuios`. If the app uses a named session, run `herdr-tuios --session NAME`.
+
+Select the same space and tab in the TUI to continue the conversation with the running agent. A tab created, split or renamed in either client appears in the other. Each client keeps its own focus, so you can leave the conversation visible in the app while working in a sibling tab in the TUI.
+
+To open Goal Manager from the focused agent with Ctrl+Q followed by Ctrl+G, install the app mod from this checkout. Make sure `hgm` is on the PATH of a new app terminal.
 
 ```sh
-git clone --branch v0.1.3 https://github.com/nwiizo/herdr-goal-manager
-cd herdr-goal-manager
+mkdir -p ~/.config/herdr-app/mods
+ln -s "$PWD/herdr-app/mods/goal-manager" ~/.config/herdr-app/mods/goal-manager
+```
+
+Set this binding in the existing `~/.config/herdr-app/keys.json`. The mod reads the focused terminal before opening the new tab. A direct `tab.new` binding loses that source.
+
+```json
+{
+  "global": {
+    "ctrl-q ctrl-g": "mod.open:goal-manager"
+  }
+}
+```
+
+With the classic `herdr` TUI (0.9.5), use `herdr-app ls` to find the conversation terminal and `hc attach ADDRESS` to share that terminal. The classic TUI keeps its own workspace list. Ctrl+\\ detaches the viewer.
+
+## Optional Herdr TUI integration
+
+To direct a conversation already open in a Herdr tab, install [Herdr TUI](https://herdr.dev) 0.9.5 or later and authenticate its agent CLI (Claude Code, Codex or GitHub Copilot). Link this checkout as a plugin:
+
+```sh
 cargo build --release --locked
-target/release/hgm --version  # hgm 0.1.3
 herdr plugin link "$PWD"
 ```
 
-**From crates.io**, if the ways above do not work for you (Rust 1.89 or
-later). `cargo install` installs only the `hgm` binary; `hgm plugin-folder`
-then makes a plugin folder around it (the manifest and a link to the binary,
-by default in `~/.local/share/herdr-goal-manager/plugin`) for Herdr to link:
+The plugin can open a conversational manager or the goal board. See the [interaction design](docs/design.md) for pinned conversations, watches and handoffs.
 
-```sh
-cargo install herdr-goal-manager --locked
-hgm --version  # hgm 0.1.3
-hgm plugin-folder
-herdr plugin link ~/.local/share/herdr-goal-manager/plugin
-```
-
-A later `cargo install herdr-goal-manager --locked` upgrades the plugin too,
-since the folder links to the installed binary.
-
-Check that `herdr plugin list` shows `herdr-goal-manager` as enabled.
-
-### 3. A shortcut
+### Shortcut
 
 Goal Manager opens through a key bound to the plugin's `open` action. Add this to
 Herdr's config, `~/.config/herdr/config.toml` (or the file `HERDR_CONFIG_PATH`
@@ -128,7 +82,7 @@ Validate it with `herdr config check` and apply it with
 `herdr server reload-config` (or **prefix, Shift+R**). The shortcut is then
 **prefix, Ctrl+G**: Herdr's prefix key (`prefix` in its config), then Ctrl+G.
 
-### 4. First run
+### Open a manager conversation
 
 1. In Herdr, open a tab (**prefix, c**), change to the folder you work in, and
    start your agent there (`claude`, `codex` or `copilot`). This tab is main:
@@ -143,20 +97,7 @@ Validate it with `herdr config check` and apply it with
    and leaves acceptance to you.
 
 Pressing the shortcut again from the same tab switches to its running manager.
-To run `hgm` in your own shell as well (`hgm overview`, `hgm log`), link the
-plugin's `target/release/hgm` onto your `PATH`: inside the archive or checkout
-folder, or for a GitHub install under
-`~/.config/herdr/plugins/github-installations/`. For the archive above:
-`ln -s ~/.local/share/hgm-v0.1.3-$target/target/release/hgm ~/.local/bin/hgm`
-(any folder on your `PATH`). The managers do not need it.
-
-### Uninstall
-
-Remove the shortcut, then run `herdr plugin uninstall herdr-goal-manager` (if
-installed from GitHub) or `herdr plugin unlink herdr-goal-manager` (if linked).
-For a crates.io install, also run `cargo uninstall herdr-goal-manager` and delete
-the plugin folder. Goal records stay in hgm's private state (see Inspect and
-recover) until you delete them.
+To unlink this checkout, run `herdr plugin unlink herdr-goal-manager`. Goal records are kept in HGM's private state.
 
 ## The manager
 
@@ -175,7 +116,7 @@ permissions belong to that provider. The manager session runs this build as plai
 private state. The manager guide is sent as instructions, not as your first
 message: Claude `--append-system-prompt`, Codex `developer_instructions`, and a
 private Copilot instructions directory (`COPILOT_CUSTOM_INSTRUCTIONS_DIRS`).
-Agents hgm launches (the manager, `impl` and `reviewer`) start with their
+Managers pinned to a classic TUI pane and their `impl` helpers start with their
 provider's allow-everything flag so they never stall on a permission prompt:
 Claude `--dangerously-skip-permissions`, Codex
 `--dangerously-bypass-approvals-and-sandbox`, Copilot `--allow-all`. A Claude
@@ -447,7 +388,6 @@ hgm correct GOAL_ID --task TASK "Use the CSV header row"   # short correction
 hgm reanchor GOAL_ID                    # the worker restates the goal
 hgm send --goal GOAL_ID --task TASK --interrupt "Stop: totals include tax"
 hgm role start impl                     # an implementer next to main
-hgm role start reviewer --agent claude  # an independent reviewer
 hgm send --to impl --goal GOAL_ID --task TASK "Write the CSV import"
 hgm review GOAL_ID "Check the totals against orders.csv"
 ```
@@ -473,6 +413,45 @@ assignments), `loop` defaults, `watch` settings and `manager.native_goal`
 (`false` keeps hgm from setting a Claude Code manager's `/goal`). A project config may only add
 to the guide. No config can switch off confirmation, budgets, word caps or human
 acceptance. `hgm config` shows what applies.
+
+## Run and review with herdr-core
+
+With `hgm` and `hc` (tested with Core 0.1.22) on PATH, a shell can start a
+local job and exit while the terminal continues. Register a goal with
+`hgm add --file goal.yaml`, then use its printed ID:
+
+```sh
+hgm run GOAL_ID
+hgm show GOAL_ID
+hgm review GOAL_ID "Check the totals against orders.csv" --agent codex
+hgm packet GOAL_ID
+```
+
+Use `hgm status --needs-me` to find goals needing input, failure investigation or acceptance. Add `--watch` for updates, or enter `watch --needs-me` on the board and press Enter to return. With `--json --watch`, each output line is a complete changed snapshot. Core events prompt a refresh; HGM also reconciles every five seconds for changes made in another shell and missed events. The watcher closes its subscriptions when you leave.
+
+`run`, `resume` and `review` record the request name, Core session (`HC_SESSION`, default `default`), optional explicit socket (`HC_SOCKET`) and returned terminal address. `hgm follow GOAL_ID` selects the newest live job, then the newest recorded job if none is live. Use `--job NAME` to choose a particular run or review from `hgm --json status`. In JSON mode, follow returns the job record and includes the goal packet when there is no live terminal. A missing terminal, unreachable Core service or older receipt without session information still leaves the goal evidence available.
+
+Core job monitoring reads structured terminal facts. Programs that send OSC 7501 to the Core terminal can report a state such as `blocked`. A quiet running command shows as `live` with no reported status. HGM keeps configured runner stdout and stderr in the attempt logs; programs can report to their controlling terminal separately. This view reads no terminal screens and sends no wake prompts.
+Dispatch success means Core accepted the launch. The goal record holds the
+execution outcome and human steps. Use `hgm resume GOAL_ID` after
+resolving a hold. A goal changed between dispatch and worker startup requires
+a new request. Runner limits, successful attempts and acceptance checks are retained across Core jobs.
+
+By default HGM selects an executable on the caller's PATH from a provider that received no linked assignment or correction on this goal, trying `claude` then `codex`. Use `--agent claude|codex` to select one explicitly. The independent-approval gate still checks the actual provider.
+HGM starts a fresh noninteractive reviewer in the goal's checkout with the
+configured model and the same restricted provider arguments as an automatic
+cross-check. The provider must be authenticated for the local Core process.
+HGM records the verdict and findings against the requested work fingerprint.
+A change to the work or the goal contract marks the verdict stale. A provider failure or invalid
+response leaves a diagnostic on `hgm log GOAL_ID`; a terminal exit alone
+supplies no verdict. Use the review ID with `hc get REVIEW_ID` to inspect an
+uncertain launch. The result appears in `hgm packet GOAL_ID` after submission.
+A watch active for that goal can receive a notice when its manager requested
+the review.
+
+Use the TUI shortcut and pinned roles when you want to keep working in an
+existing agent conversation. Core jobs use the local filesystem and HGM
+state directory; remote Core workers are outside this workflow.
 
 ## Review a result
 
@@ -550,7 +529,7 @@ with a message naming the reason and the next commands (`hgm review`, then
 `hgm resume`). Without the setting nothing changes. A verdict never completes a
 task or accepts the goal, and hgm never merges or lands anything on it.
 
-The reviewer guide asks reviewers to judge the files and the diff rather than a
+The Core review prompt asks reviewers to judge the files and the diff rather than a
 summary, to block only on a problem they can show (a failing command, a wrong
 line) and to leave everything else as advisory findings, which become
 follow-ups.

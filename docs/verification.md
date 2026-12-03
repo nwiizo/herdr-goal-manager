@@ -2,6 +2,52 @@
 
 Status: local experimental build, not yet approved for publication.
 
+## Official Herdr TUI shortcut (2026-12-01)
+
+On macOS, isolated sessions of the official `herdr` 0.9.5 TUI used a copy of the user's keybindings and `herdr plugin link` against this checkout's release build. Pressing Ctrl+Q and then Ctrl+G in each source pane opened a focused `Goal Manager` tab with the matching executable. The configured fallback was Codex throughout.
+
+| Original pane | Verified in the new tab |
+| --- | --- |
+| Claude Code 2.1.333 | Herdr reported `claude` for both panes, and the manager showed the Claude Code welcome screen. Repeating the shortcut from the original pane focused the same manager, with two tabs total. |
+| Codex 0.172.0 | With the Claude panes still open, Herdr reported `codex` for both Codex panes. The manager displayed the Codex input prompt and HGM's conversation opener. |
+| GitHub Copilot CLI 1.0.117 | Herdr reported `copilot` for both panes. The manager showed Copilot's folder-trust dialog for the test project. |
+
+In a separate tab of the official TUI, `hgm panel` ran [the example goal](../examples/command.yaml) on Core 0.1.22. Its runner wrote `Report ready` to `report.txt`. After inspecting the file, the tester recorded the review, resumed the goal and accepted the test result. The panel displayed `Completed` with both tasks complete. The content check passed at review and acceptance, and the generation task ran once. Provider startup used isolated configuration. No authenticated model conversation was exercised.
+
+## Desktop app and TUI sharing (2026-12-01)
+
+The Goal Manager app shortcut was exercised on app 0.1.18 and Core 0.1.22 with separate terminals reporting Claude Code, Codex and GitHub Copilot. With all three in the same space, the mod opened the provider from the selected terminal. From a plain shell it launched `hgm` with the normal fallback. The check used OSC 7501 reports and controlled provider executables. A direct CLI test also covers the Core terminal address, a finished terminal, inherited agent context and an explicit provider override.
+
+With the new default entry point, launching `hgm` in an app tab started the installed Codex CLI. Herdr app and herdr-tuios showed that same Core terminal and Codex prompt. The isolated Codex configuration used a loopback endpoint without a model server. This checked client startup and shared conversation state. A separate integration test used a controlled provider to write a file, record task evidence, run its content check and reach `ready_for_review` without accepting on the user's behalf.
+
+Herdr app 0.1.18 and the independent herdr-tuios 0.2.2 client connected to one isolated Core 0.1.22 session on macOS arm64. In the app, a custom Ctrl+Q, Ctrl+G binding opened the HGM board. The TUI listed the same space and tab IDs and read the board prompt from the same Core terminal. Creating a sibling tab through the running TUI made it appear in the app while the app stayed on the board. Renaming that tab in the app updated its label in the TUI with the original tab ID.
+
+On macOS arm64, an isolated Herdr app 0.1.18 space ran the release HGM board on Core 0.1.22. The app listed the board's detached run as a child terminal. Its Peek window showed the command output and a red “needs you” indicator after an OSC 7501 blocked report. The board's decision list showed `input_needed`. Completing the manual task, resuming and requesting a controlled review produced a passing check and a current approval.
+
+A separate Herdr TUI 0.9.5 session read the same review from the same workspace and HGM state directory. From that TUI, `hc attach` joined the app's board terminal. Accepting the goal from the TUI displayed the entered evidence and `Completed` in the desktop window. The automatic task retained one attempt. The reviewer was a fixture; this check exercised the GUI and shared terminal without provider credentials.
+
+## Following jobs and live status (2026-12-01)
+
+An isolated Core 0.1.22 session on macOS arm64 ran a controlled command. A second shell with a different `HC_SESSION` followed the goal, attached to the original live terminal and detached with Ctrl+\\. While the command was silent it was live and absent from `status --needs-me`. An OSC 7501 `blocked` report on its controlling terminal made it appear as `input_needed` in the open status stream. After the command generated a report, its terminal finished with exit code 1 and the goal packet correctly showed the outstanding human task. Completing that task and resuming reached `acceptance_needed`. The review fixture produced a current verdict. Restarting the isolated Core server preserved the goal-to-job lookup, and explicit acceptance removed the goal from the live decision list.
+
+## Local Core execution and reviews (2026-12-01)
+
+An isolated macOS arm64 session ran the official `hc 0.1.22` binary. HGM and
+Core used temporary state. Controlled executables implemented the Claude and
+Codex response formats for these checks.
+
+| Operation | Observed result |
+| --- | --- |
+| Start a goal with `run`, then `resume` | Both terminals exited successfully. The goal reached `ready_for_review`; the successful task wrote its output exactly once. |
+| Edit a file while a Core review is running | The launch command had returned while the terminal was still live. The final approval appeared in the goal packet with `current_at_submit: false` and `fresh: stale`. A new review of the resulting work was current. |
+| Return invalid JSON or close a running review terminal | Each produced a `review_failed` event. After `hc kill` the controlled reviewer process had exited. |
+
+The default Core flow was rechecked from a shell without Herdr TUI. With `examples/command.yaml`, `run` reached `needs_input`, `complete` and `resume` reached `ready_for_review`, default `review` recorded a current approval, and `accept` reached `completed`. The command task retained one attempt. The release binary also completed this sequence from the goal board (now opened with `hgm panel`), using `file`, `confirm`, `run`, `complete`, `resume`, `review`, `packet` and `accept`.
+
+The CLI tests also cover replacement of a goal contract, duplicate worker
+startup and a goal changed before a detached run starts. Live provider account
+authentication and model output remain unverified for this backend.
+
 ## Native goal placement, manager goal and await (2026-11-16)
 
 Herdr 0.9.5, Claude Code 2.1.325 (main and Goal Manager on Haiku 5.5). Run

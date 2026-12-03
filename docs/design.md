@@ -1,11 +1,27 @@
 # Interaction design: readers and principles
 
-hgm has three readers. Each sees different things at different times, and the
+The default interface is a conversation with a coding agent working directly in the project. The agent uses HGM to track tasks, run checks through Core and present evidence for acceptance. The board is available with `hgm panel`. The optional manager pinned to a classic Herdr TUI pane has three readers. Each sees different things at different times, and the
 prompts are hgm's interface to two of them. This document says what each is
 shown and when, and the principles that decide it. Each principle names the
 observation behind it (from a day of real use, 2026-11-15, and the native
 check of 2026-11-16) and how it is checked: a test, a measurement, or review
 only.
+
+## Designing the Core workflow
+
+The job is to leave running work and later decide what needs attention, using the goal as the reference throughout. Core owns terminal lifetimes and exposes process observations. HGM owns the contract, task attempts, evidence and acceptance. These operations are available in the CLI and the goal board.
+
+| Order | Implemented workflow | Observable result |
+| --- | --- | --- |
+| 1 | Use `follow N` on the board or `hgm follow GOAL_ID`. HGM looks up the recorded session, unique request name and terminal address. Finished or missing jobs lead to the evidence packet. | From a new shell, reach the intended output without copying a terminal address or accidentally attaching to a different session's terminal. |
+| 2 | `hgm status --needs-me --watch` joins Core terminal observations to HGM attempts and acceptance state. It snapshots on connection and reconciles after reconnecting. | A person with several goals can find the one that needs a decision without opening each terminal. A disconnected board recovers missed changes, and an exit alone cannot mark a goal accepted. |
+| 3 | The Core view consumes labeled job events and reported program status. A silent program shows its process state and can be opened with `follow`. Screen inspection stays in the TUI conversation integration. | A quiet compiler or provider does not trigger an idle reminder, and the user can still inspect a program that reports no structured status. |
+
+In a local Core 0.1.22 check, a command successfully generated a report and its goal waited for human inspection. The terminal exited with code 1 while HGM recorded `needs_input`. An attention view should show the outstanding inspection and link to its evidence. Treating every nonzero exit as a failed goal would send the user looking for a broken command.
+
+Two projects illustrate the split. The experimental Herdr App backend in AWS Labs' CLI Agent Orchestrator delivers inbox messages using Core status events. Sheprd streams output from Core terminals into its desktop workspace. HGM can use these capabilities for notifications and attachment while continuing to evaluate task dependencies, review freshness and human acceptance locally. [CAO backend](https://github.com/awslabs/cli-agent-orchestrator/blob/main/docs/herdr-app.md) · [Sheprd terminals](https://github.com/sheprd-labs/sheprd/blob/main/website/docs/terminals.md)
+
+Core supports remote terminals. HGM keeps its checkout, goal state and reviewer executable paths local today. A remote execution feature would first need to define which machine owns artifacts and how a review identifies the same revision. [Core commands and API](https://github.com/herdrdev/herdr-core)
 
 ## The readers
 
@@ -33,14 +49,12 @@ own short native goal while a confirmed goal of the tab is in progress: its
 exits are every goal ready for review, waiting, completed or cancelled, or a
 decision only the person can make.
 
-**The worker** (main, an `impl` helper, a reviewer) receives what hgm types:
+**The worker** (main or an `impl` helper) receives what hgm types:
 a linked assignment (the manager's text, the contract, the checkout and write
 scope, and the commands that record decisions, follow-ups and reports), a
 correction that points back to the contract, a goal check that asks for a
 restatement recorded with `hgm report`, the native goal condition (a Claude
-Code main, queued right behind a linked assignment), and the handoff request. Helpers also read their role guide. A
-worker writes back only through hgm (`report`, `decision`, `follow-up`,
-`review-submit`), so the manager never needs the provider's transcript.
+Code main, queued right behind a linked assignment), and the handoff request. Helpers also read their role guide. A worker records reports, decisions and follow-ups with HGM. Core reviewers return structured findings that HGM validates and stores in the packet.
 
 ## Principles
 
@@ -86,7 +100,7 @@ worker writes back only through hgm (`report`, `decision`, `follow-up`,
    `add_validate_reports_problems_and_words_per_field_without_registering`.
 
 6. **Short by default, detail on request.** `add`, `confirm`, `complete` and
-   `run` print the id, state and next command; `status` and `list` leave out
+   `run` print the next command; a Core launch also returns its terminal address; `status` and `list` leave out
    finished goals and say how many.
    *Observed:* those commands printed the whole goal and the manager filtered
    them with grep; two cancelled drafts stayed in `status` all day.
