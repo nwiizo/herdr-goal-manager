@@ -1,2 +1,4 @@
 /target/
 .DS_Store
+/herdr-app/mods/goal-manager/gpui-kit.d.ts
+/herdr-app/mods/goal-manager/jsconfig.json
