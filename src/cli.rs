@@ -12,6 +12,8 @@ use std::{io::Write, path::PathBuf};
 #[command(
     name = "hgm",
     version,
+    propagate_version = true,
+    after_long_help = "Resume a handoff\n  hgm status\n  hgm list\n  hgm show GOAL_ID --json\n\nRead the recorded evidence and pending acceptance before rerunning a command.",
     about = "Manage goals, evidence, and human/command work in Herdr"
 )]
 pub(crate) struct Cli {
